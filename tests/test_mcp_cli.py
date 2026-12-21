@@ -284,6 +284,26 @@ def test_mcp_fresh_random_session_per_connection(tmp_path: Path, monkeypatch):
     assert seen[0] != seen[1]
 
 
+def test_mcp_serve_stdio_handles_invalid_utf8_bytes(tmp_path: Path, monkeypatch):
+    from tokdsl import mcp_server
+
+    engine, _ = _make_engine(tmp_path)
+    raw_in = b"\xff\xfe\n" + (
+        json.dumps({"jsonrpc": "2.0", "id": 7, "method": "ping"}) + "\n"
+    ).encode("utf-8")
+    stdin_wrapper = io.TextIOWrapper(io.BytesIO(raw_in), encoding="utf-8", errors="strict")
+    stdout_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", stdin_wrapper)
+    monkeypatch.setattr(sys, "stdout", stdout_buf)
+
+    mcp_server.serve_stdio(engine)
+    replies = [json.loads(line) for line in stdout_buf.getvalue().splitlines()]
+    assert len(replies) == 2
+    assert replies[0]["error"]["code"] == -32700
+    assert replies[0]["error"]["message"] == "Parse error"
+    assert replies[1] == {"jsonrpc": "2.0", "id": 7, "result": {}}
+
+
 def test_cli_subcommands(tmp_path: Path):
     root = tmp_path / "repo"
     root.mkdir()

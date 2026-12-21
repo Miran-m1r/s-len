@@ -449,3 +449,96 @@ def test_engine_wrap_command_validates_compressor_before_exec(tmp_path: Path):
             eng.wrap_command([sys.executable, "-c", "print('hi')"], compressor="bogus")
     mock_run.assert_not_called()
 
+
+def test_engine_masks_internal_identifiers_before_vaulting(tmp_path: Path):
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text('internal_identifiers = ["AcmeInternal"]\n', encoding="utf-8")
+    cfg = load_config(config_path=cfg_file, state_dir=tmp_path / "state", cli_roots=[root])
+    eng = Engine(cfg, use_keychain=False, master_key=b"\x24" * 32)
+
+    # Confirm nothing is vaulted yet.
+    assert eng.vault.all_secrets() == []
+
+    # 1. gd (git.diff)
+    with patch(
+        "tokdsl.macros.subprocess.run",
+        return_value=subprocess.CompletedProcess(["git", "diff"], 0, "+host=AcmeInternal\n", ""),
+    ):
+        gd_out = eng.execute("gd", session_id="id1")
+    assert "AcmeInternal" not in gd_out
+    assert eng.vault.find_aliases_in_text(gd_out)
+
+    # 2. Fresh engine for t (dev.test) before any vaulting.
+    cfg_t = load_config(config_path=cfg_file, state_dir=tmp_path / "state_t", cli_roots=[root])
+    eng_t = Engine(cfg_t, use_keychain=False, master_key=b"\x25" * 32)
+    assert eng_t.vault.all_secrets() == []
+    with patch(
+        "tokdsl.macros.subprocess.run",
+        return_value=subprocess.CompletedProcess(["pytest"], 0, "FAIL AcmeInternal\n", ""),
+    ):
+        t_out = eng_t.execute("t", session_id="id2")
+    assert "AcmeInternal" not in t_out
+    assert eng_t.vault.find_aliases_in_text(t_out)
+
+    # 3. Fresh engine for wrap_command before any vaulting.
+    cfg_w = load_config(config_path=cfg_file, state_dir=tmp_path / "state_w", cli_roots=[root])
+    eng_w = Engine(cfg_w, use_keychain=False, master_key=b"\x26" * 32)
+    assert eng_w.vault.all_secrets() == []
+    wrap_out = eng_w.wrap_command([sys.executable, "-c", "print('svc=AcmeInternal')"], session_id="id3")
+    assert "AcmeInternal" not in wrap_out
+    assert eng_w.vault.find_aliases_in_text(wrap_out)
+
+    # 4. Fresh engine for net.http via local loopback server before any vaulting.
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"hello AcmeInternal"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cfg_h = load_config(config_path=cfg_file, state_dir=tmp_path / "state_h", cli_roots=[root])
+        eng_h = Engine(cfg_h, use_keychain=False, master_key=b"\x27" * 32)
+        assert eng_h.vault.all_secrets() == []
+        http_out = eng_h.execute(f"http http://127.0.0.1:{port}/check", allow_t2=False, session_id="id4")
+        assert "AcmeInternal" not in http_out
+        assert eng_h.vault.find_aliases_in_text(http_out)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    # 5. internal_identifiers matching the letters of an existing $xx alias must not corrupt it.
+    existing_alias = eng.vault.mask_value("some-secret-val", "secret")
+    alias_letters = existing_alias.lstrip(eng.vault.alias_prefix)
+    cfg_alias_path = tmp_path / "cfg_alias.toml"
+    cfg_alias_path.write_text(
+        f'internal_identifiers = ["{alias_letters}"]\n', encoding="utf-8"
+    )
+    cfg_a = load_config(
+        config_path=cfg_alias_path,
+        state_dir=tmp_path / "state_a",
+        cli_roots=[root],
+    )
+    eng_a = Engine(cfg_a, use_keychain=False, master_key=b"\x24" * 32)
+    a1 = eng_a.vault.mask_value("some-secret-val", "secret")
+    assert a1 == existing_alias
+    assert eng_a.masker.mask_text(f"KEY={a1} raw={alias_letters}", source_path=None).startswith(
+        f"KEY={a1} raw="
+    )
+    assert eng_a.masker.mask_text(f"KEY={a1}", source_path=None) == f"KEY={a1}"
+

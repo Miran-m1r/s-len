@@ -22,8 +22,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tokdsl.config import Config
-from tokdsl.masker import Masker
-from tokdsl.vault import UnmaskDeniedError, Vault
+from tokdsl.masker import Masker, is_env_file
+from tokdsl.vault import UnknownAliasError, UnmaskDeniedError, Vault
 
 PATCH_FIND_MARKER = "<<<FIND"
 PATCH_REPLACE_MARKER = "===REPLACE"
@@ -99,6 +99,7 @@ class MacroResult:
     tier: RiskTier
     compressor: str
     source_path: Path | None = None
+    already_masked: bool = False
 
 
 @dataclass(frozen=True)
@@ -506,9 +507,11 @@ def _run_argv(
         )
     stdout = proc.stdout
     stderr = proc.stderr
+    already_masked = False
     if masker is not None:
-        stdout = masker.mask_text(masker.scrub_output(stdout))
-        stderr = masker.mask_text(masker.scrub_output(stderr))
+        stdout = masker.mask_text(masker.scrub_output(stdout), source_path=None)
+        stderr = masker.mask_text(masker.scrub_output(stderr), source_path=None)
+        already_masked = True
     return MacroResult(
         ok=proc.returncode == 0,
         exit_code=proc.returncode,
@@ -517,6 +520,7 @@ def _run_argv(
         redacted_argv=redacted,
         tier=tier,
         compressor=compressor,
+        already_masked=already_masked,
     )
 
 
@@ -699,6 +703,22 @@ def _handle_fs_read(ctx: _ExecCtx) -> MacroResult:
     )
 
 
+def _check_env_unknown_aliases(
+    candidate: Path,
+    resolved: Path,
+    texts: tuple[str, ...],
+    vault: Vault,
+) -> None:
+    # Scope strict unknown-alias rejection to .env files only; general source files
+    # (.sh, .js, .php, etc.) legitimately contain lowercase tokens like $id, $el, $vm, $tx.
+    if not (is_env_file(candidate) or is_env_file(resolved)):
+        return
+    for text in texts:
+        for tok in vault.find_aliases_in_text(text):
+            if not vault.has_alias(tok):
+                raise UnknownAliasError(tok)
+
+
 def _handle_fs_write(ctx: _ExecCtx) -> MacroResult:
     (raw_path,) = ctx.parsed_args
     candidate, resolved, tier = _check_fs_path(ctx, raw_path)
@@ -714,6 +734,7 @@ def _handle_fs_write(ctx: _ExecCtx) -> MacroResult:
             compressor=ctx.spec.output_compressor,
             source_path=candidate,
         )
+    _check_env_unknown_aliases(candidate, resolved, (ctx.body,), ctx.vault)
     content, _ = _unmask_text_for_sink(
         ctx.body,
         ctx.vault,
@@ -774,6 +795,7 @@ def _handle_fs_patch(ctx: _ExecCtx) -> MacroResult:
             source_path=candidate,
         )
     old_raw, new_raw = parsed_patch
+    _check_env_unknown_aliases(candidate, resolved, (old_raw, new_raw), ctx.vault)
     sink = f"file:{resolved}"
     preview = f"{ctx.spec.op} {raw_path}"
     old_text, _ = _unmask_text_for_sink(old_raw, ctx.vault, sink=sink, preview=preview)
@@ -1053,17 +1075,200 @@ def _handle_fs_mv(ctx: _ExecCtx) -> MacroResult:
     )
 
 
+def _reject_dst_symlink(path: Path, ctx: _ExecCtx, *, preview: str) -> None:
+    if not ctx.allow_t2:
+        _require_t2(
+            ctx.spec,
+            ctx.raw_args,
+            ctx.config,
+            ctx.allow_t2,
+            preview=preview,
+            reason=f"destination symlink refused: {path}",
+        )
+    raise OSError(errno.ELOOP, "refused destination symlink", str(path))
+
+
+def _check_no_dst_symlink_components(candidate: Path, ctx: _ExecCtx, *, preview: str) -> None:
+    # Check only components beneath the trusted root so OS-level symlinks (e.g. macOS /var -> /private/var) are allowed.
+    for root in ctx.config.trusted_roots:
+        root_raw = Path(root).expanduser()
+        root_res = root_raw.resolve(strict=False)
+        for base in (root_raw, root_res):
+            if candidate.is_relative_to(base):
+                cur = root_res
+                for part in candidate.relative_to(base).parts:
+                    if part == ".":
+                        continue
+                    if part == "..":
+                        cur = cur.parent
+                        continue
+                    cur = cur / part
+                    if cur.is_symlink():
+                        _reject_dst_symlink(cur, ctx, preview=preview)
+                return
+    if candidate.is_symlink():
+        _reject_dst_symlink(candidate, ctx, preview=preview)
+
+
+def _check_dst_target(path: Path, ctx: _ExecCtx, *, preview: str) -> None:
+    if path.is_symlink():
+        _reject_dst_symlink(path, ctx, preview=preview)
+    _, inside = resolve_trusted_path(str(path), ctx.config.trusted_roots)
+    if not inside:
+        _require_t2(
+            ctx.spec,
+            ctx.raw_args,
+            ctx.config,
+            ctx.allow_t2,
+            preview=preview,
+            reason="destination path outside trusted roots",
+        )
+
+
+def _check_symlink_target(dst_link: Path, link_target: str, ctx: _ExecCtx, *, preview: str) -> None:
+    effective = Path(link_target) if os.path.isabs(link_target) else (dst_link.parent / link_target)
+    _, inside = resolve_trusted_path(str(effective), ctx.config.trusted_roots)
+    if not inside:
+        _require_t2(
+            ctx.spec,
+            ctx.raw_args,
+            ctx.config,
+            ctx.allow_t2,
+            preview=preview,
+            reason="source symlink target outside trusted roots",
+        )
+
+
+def _mkdir_no_symlink(path: Path, ctx: _ExecCtx, *, preview: str) -> None:
+    if path.is_symlink():
+        _reject_dst_symlink(path, ctx, preview=preview)
+    if path.exists():
+        if not path.is_dir():
+            raise OSError(errno.ENOTDIR, "destination exists and is not a directory", str(path))
+        return
+    missing: list[Path] = []
+    cur = path
+    while not cur.exists():
+        if cur.is_symlink():
+            _reject_dst_symlink(cur, ctx, preview=preview)
+        missing.append(cur)
+        nxt = cur.parent
+        if nxt == cur:
+            break
+        cur = nxt
+    for directory in reversed(missing):
+        _check_dst_target(directory, ctx, preview=preview)
+        directory.mkdir(exist_ok=True)
+
+
+def _copy_file_no_symlink(src: Path, dst: Path) -> None:
+    read_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    src_fd = os.open(src, read_flags)
+    try:
+        src_st = os.fstat(src_fd)
+        if not stat.S_ISREG(src_st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(src))
+        write_flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        dst_fd = os.open(dst, write_flags, 0o600)
+        try:
+            dst_st = os.fstat(dst_fd)
+            if not stat.S_ISREG(dst_st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", str(dst))
+            if (src_st.st_dev, src_st.st_ino) == (dst_st.st_dev, dst_st.st_ino):
+                raise OSError(errno.EINVAL, "source and destination are the same file", str(dst))
+            os.ftruncate(dst_fd, 0)
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                written = 0
+                while written < len(view):
+                    n = os.write(dst_fd, view[written:])
+                    if n <= 0:
+                        raise OSError(f"short write to {dst}")
+                    written += n
+            os.fchmod(dst_fd, stat.S_IMODE(src_st.st_mode))
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+
+
+def _copy_dir_no_symlink(
+    src_resolved: Path,
+    dst_resolved: Path,
+    ctx: _ExecCtx,
+    *,
+    preview: str,
+) -> None:
+    if dst_resolved == src_resolved or dst_resolved.is_relative_to(src_resolved):
+        raise OSError(errno.EINVAL, "cannot copy directory into itself", str(dst_resolved))
+    _check_dst_target(dst_resolved, ctx, preview=preview)
+    dirs_to_create: list[Path] = [dst_resolved]
+    files_to_copy: list[tuple[Path, Path]] = []
+    symlinks_to_create: list[tuple[str, Path]] = []
+
+    for dirpath, dirnames, filenames in os.walk(src_resolved, topdown=True, followlinks=False):
+        rel_dir = Path(dirpath).relative_to(src_resolved)
+        cur_dst = dst_resolved if str(rel_dir) == "." else (dst_resolved / rel_dir)
+        if str(rel_dir) != ".":
+            _check_dst_target(cur_dst, ctx, preview=preview)
+            if cur_dst.exists() and not cur_dst.is_dir():
+                raise OSError(errno.ENOTDIR, "destination exists and is not a directory", str(cur_dst))
+            dirs_to_create.append(cur_dst)
+
+        next_dirnames: list[str] = []
+        for name in sorted(dirnames):
+            src_child = Path(dirpath) / name
+            dst_child = cur_dst / name
+            _check_dst_target(dst_child, ctx, preview=preview)
+            if src_child.is_symlink():
+                link_target = os.readlink(src_child)
+                _check_symlink_target(dst_child, link_target, ctx, preview=preview)
+                symlinks_to_create.append((link_target, dst_child))
+            else:
+                next_dirnames.append(name)
+        dirnames[:] = next_dirnames
+
+        for name in sorted(filenames):
+            src_child = Path(dirpath) / name
+            dst_child = cur_dst / name
+            _check_dst_target(dst_child, ctx, preview=preview)
+            if src_child.is_symlink():
+                link_target = os.readlink(src_child)
+                _check_symlink_target(dst_child, link_target, ctx, preview=preview)
+                symlinks_to_create.append((link_target, dst_child))
+            else:
+                files_to_copy.append((src_child, dst_child))
+
+    for directory in dirs_to_create:
+        _mkdir_no_symlink(directory, ctx, preview=preview)
+    for src_file, dst_file in files_to_copy:
+        _check_dst_target(dst_file, ctx, preview=preview)
+        _copy_file_no_symlink(src_file, dst_file)
+    for link_target, dst_link in symlinks_to_create:
+        _check_dst_target(dst_link, ctx, preview=preview)
+        os.symlink(link_target, dst_link)
+
+
 def _handle_fs_cp(ctx: _ExecCtx) -> MacroResult:
     src_raw, dst_raw = ctx.parsed_args
     _, src_resolved, src_tier = _check_fs_path(ctx, src_raw)
-    _, dst_resolved, dst_tier = _check_fs_path(ctx, dst_raw)
+    dst_candidate, dst_resolved, dst_tier = _check_fs_path(ctx, dst_raw)
     tier = RiskTier.T2 if RiskTier.T2 in (src_tier, dst_tier) else ctx.spec.risk_tier
+    preview = f"{ctx.spec.op} {src_raw} {dst_raw}"
+    _check_no_dst_symlink_components(dst_candidate, ctx, preview=preview)
     try:
         if src_resolved.is_dir():
-            shutil.copytree(src_resolved, dst_resolved, symlinks=True, dirs_exist_ok=True)
+            _copy_dir_no_symlink(src_resolved, dst_resolved, ctx, preview=preview)
         else:
-            dst_resolved.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_resolved, dst_resolved)
+            eff_dst = (dst_resolved / src_resolved.name) if dst_resolved.is_dir() else dst_resolved
+            _check_dst_target(eff_dst, ctx, preview=preview)
+            _mkdir_no_symlink(eff_dst.parent, ctx, preview=preview)
+            _copy_file_no_symlink(src_resolved, eff_dst)
+    except PolicyDeniedError:
+        raise
     except OSError as exc:
         return MacroResult(
             ok=False,
@@ -1761,7 +1966,10 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
     try:
         with opener.open(req, timeout=ctx.timeout) as resp:
             status = getattr(resp, "status", 200)
-            payload = ctx.masker.scrub_output(resp.read().decode("utf-8", errors="replace"))
+            payload = ctx.masker.mask_text(
+                ctx.masker.scrub_output(resp.read().decode("utf-8", errors="replace")),
+                source_path=None,
+            )
         return MacroResult(
             ok=200 <= status < 400,
             exit_code=0 if 200 <= status < 400 else status,
@@ -1770,10 +1978,14 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
             redacted_argv=redacted_argv,
             tier=tier,
             compressor=ctx.spec.output_compressor,
+            already_masked=True,
         )
     except urllib.error.HTTPError as exc:
         err_body = (
-            ctx.masker.scrub_output(exc.read().decode("utf-8", errors="replace"))
+            ctx.masker.mask_text(
+                ctx.masker.scrub_output(exc.read().decode("utf-8", errors="replace")),
+                source_path=None,
+            )
             if exc.fp is not None
             else ""
         )
@@ -1781,21 +1993,62 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
             ok=False,
             exit_code=exc.code,
             stdout=err_body,
-            stderr=ctx.masker.scrub_output(f"HTTP {exc.code}: {exc.reason}"),
+            stderr=ctx.masker.mask_text(
+                ctx.masker.scrub_output(f"HTTP {exc.code}: {exc.reason}"),
+                source_path=None,
+            ),
             redacted_argv=redacted_argv,
             tier=tier,
             compressor=ctx.spec.output_compressor,
+            already_masked=True,
         )
     except urllib.error.URLError as exc:
         return MacroResult(
             ok=False,
             exit_code=1,
             stdout="",
-            stderr=ctx.masker.scrub_output(str(exc.reason)),
+            stderr=ctx.masker.mask_text(
+                ctx.masker.scrub_output(str(exc.reason)),
+                source_path=None,
+            ),
             redacted_argv=redacted_argv,
             tier=tier,
             compressor=ctx.spec.output_compressor,
+            already_masked=True,
         )
+
+
+def _check_wc_args(ctx: _ExecCtx, rest: list[str], tier: RiskTier) -> RiskTier:
+    end_of_options = False
+    for arg in rest:
+        if not end_of_options:
+            if arg == "--":
+                end_of_options = True
+                continue
+            if arg.startswith("--files"):
+                return _require_t2(
+                    ctx.spec,
+                    ctx.raw_args,
+                    ctx.config,
+                    ctx.allow_t2,
+                    preview=f"{ctx.spec.op} wc {arg}",
+                    reason="wc --files0-from is not allowed at T0",
+                )
+            if arg.startswith("-") and arg != "-":
+                continue
+        if arg == "-":
+            continue
+        _, _, inside = _resolve_for_macro(arg, ctx.config.trusted_roots)
+        if not inside:
+            return _require_t2(
+                ctx.spec,
+                ctx.raw_args,
+                ctx.config,
+                ctx.allow_t2,
+                preview=f"{ctx.spec.op} wc {arg}",
+                reason="wc path outside trusted roots",
+            )
+    return tier
 
 
 def _handle_raw_run(ctx: _ExecCtx) -> MacroResult:
@@ -1815,6 +2068,8 @@ def _handle_raw_run(ctx: _ExecCtx) -> MacroResult:
             preview=f"{ctx.spec.op} {cmd}",
             reason=f"command {cmd!r} not in safe_raw_cmds",
         )
+    elif cmd == "wc":
+        tier = _check_wc_args(ctx, rest, tier)
     cwd = ctx.config.trusted_roots[0] if ctx.config.trusted_roots else None
     return _run_argv(
         [cmd, *rest],

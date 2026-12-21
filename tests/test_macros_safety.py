@@ -1070,4 +1070,152 @@ def test_fix_round2_regressions(tmp_path: Path):
     assert st_exc.value.tier == RiskTier.T2
 
 
+def test_fs_cp_blocks_destination_symlink_escapes_and_allows_safe_copies(tmp_path: Path):
+    from tokdsl.engine import Engine
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[root])
+    eng = Engine(cfg, use_keychain=False, master_key=b"\x21" * 32)
+
+    # Variant 1: dir copy where dst/sub -> /outside traverses symlink and overwrites /outside/pwn.txt.
+    src_dir1 = root / "src1"
+    (src_dir1 / "sub").mkdir(parents=True)
+    (src_dir1 / "sub" / "pwn.txt").write_text("ATTACKER", encoding="utf-8")
+    outside_pwn = outside / "pwn.txt"
+    outside_pwn.write_text("ORIGINAL", encoding="utf-8")
+    dst_dir1 = root / "dst1"
+    dst_dir1.mkdir()
+    (dst_dir1 / "sub").symlink_to(outside)
+
+    out1 = eng.execute(f"cp {src_dir1} {dst_dir1}", allow_t2=False, session_id="cp1")
+    assert out1.startswith("err need_t2 ")
+    assert outside_pwn.read_text(encoding="utf-8") == "ORIGINAL"
+
+    # Variant 2: dir copy where dst/file.txt -> /outside/file.txt overwrites target.
+    src_dir2 = root / "src2"
+    src_dir2.mkdir()
+    (src_dir2 / "file.txt").write_text("ATTACKER", encoding="utf-8")
+    outside_file = outside / "file.txt"
+    outside_file.write_text("ORIGINAL", encoding="utf-8")
+    dst_dir2 = root / "dst2"
+    dst_dir2.mkdir()
+    (dst_dir2 / "file.txt").symlink_to(outside_file)
+
+    out2 = eng.execute(f"cp {src_dir2} {dst_dir2}", allow_t2=False, session_id="cp2")
+    assert out2.startswith("err need_t2 ")
+    assert outside_file.read_text(encoding="utf-8") == "ORIGINAL"
+
+    # Variant 3: single-file copy cp src.txt dst where dst/src.txt -> /outside/f.txt.
+    src_file = root / "src.txt"
+    src_file.write_text("ATTACKER", encoding="utf-8")
+    outside_f = outside / "f.txt"
+    outside_f.write_text("ORIGINAL", encoding="utf-8")
+    dst_dir3 = root / "dst3"
+    dst_dir3.mkdir()
+    (dst_dir3 / "src.txt").symlink_to(outside_f)
+
+    out3 = eng.execute(f"cp {src_file} {dst_dir3}", allow_t2=False, session_id="cp3")
+    assert out3.startswith("err need_t2 ")
+    assert outside_f.read_text(encoding="utf-8") == "ORIGINAL"
+
+    # Legitimate intra-root single-file copy (to file path and into dir) succeeds.
+    legit_src = root / "hello.txt"
+    legit_src.write_text("hello world", encoding="utf-8")
+    legit_src.chmod(0o644)
+    assert eng.execute(f"cp {legit_src} {root / 'hello_copy.txt'}", allow_t2=False, session_id="cp4").startswith("ok copied ")
+    assert (root / "hello_copy.txt").read_text(encoding="utf-8") == "hello world"
+    target_dir = root / "target_dir"
+    target_dir.mkdir()
+    assert eng.execute(f"cp {legit_src} {target_dir}", allow_t2=False, session_id="cp4").startswith("ok copied ")
+    assert (target_dir / "hello.txt").read_text(encoding="utf-8") == "hello world"
+
+    # Legitimate intra-root dir copy preserves intra-root source symlinks.
+    good_src = root / "good_src"
+    (good_src / "inner").mkdir(parents=True)
+    (good_src / "inner" / "data.txt").write_text("data", encoding="utf-8")
+    (good_src / "link.txt").symlink_to("inner/data.txt")
+    good_dst = root / "good_dst"
+    assert eng.execute(f"cp {good_src} {good_dst}", allow_t2=False, session_id="cp5").startswith("ok copied ")
+    assert (good_dst / "inner" / "data.txt").read_text(encoding="utf-8") == "data"
+    assert (good_dst / "link.txt").is_symlink()
+    assert (good_dst / "link.txt").read_text(encoding="utf-8") == "data"
+
+    # Copying a directory into itself/descendant fails cleanly.
+    self_out = eng.execute(f"cp {good_src} {good_src / 'sub_self'}", allow_t2=False, session_id="cp6")
+    assert self_out.startswith("err ")
+
+
+def test_raw_run_wc_enforces_trusted_root_and_blocks_files0_from(tmp_path: Path):
+    from tokdsl.engine import Engine
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    local_file = root / "notes.txt"
+    local_file.write_text("one\ntwo\nthree\n", encoding="utf-8")
+    outside_file = tmp_path / "secret.txt"
+    outside_file.write_text("a\nb\n", encoding="utf-8")
+    escape_link = root / "esc.txt"
+    escape_link.symlink_to(outside_file)
+
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[root])
+    eng = Engine(cfg, use_keychain=False, master_key=b"\x22" * 32)
+
+    assert eng.execute("run wc -l /etc/passwd", allow_t2=False, session_id="wc1").startswith("err need_t2 ")
+    assert eng.execute("run wc -l -- /etc/passwd", allow_t2=False, session_id="wc1").startswith("err need_t2 ")
+    assert eng.execute(f"run wc -l {escape_link}", allow_t2=False, session_id="wc1").startswith("err need_t2 ")
+    assert eng.execute(f"run wc -l --files0-from={local_file}", allow_t2=False, session_id="wc1").startswith("err need_t2 ")
+    assert eng.execute(f"run wc -l --files0-from {local_file}", allow_t2=False, session_id="wc1").startswith("err need_t2 ")
+
+    ok_out = eng.execute(f"run wc -l {local_file}", allow_t2=False, session_id="wc2")
+    assert "3" in ok_out and not ok_out.startswith("err ")
+
+
+def test_env_write_and_patch_reject_unknown_aliases_without_breaking_code(tmp_path: Path):
+    from tokdsl.engine import Engine
+
+    root = tmp_path / "repo"
+    root.mkdir()
+    env_file = root / ".env"
+    env_file.write_text("API_KEY=initial\n", encoding="utf-8")
+    link_to_env = root / "active.cfg"
+    link_to_env.symlink_to(env_file)
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[root])
+    eng = Engine(cfg, use_keychain=False, master_key=b"\x23" * 32)
+
+    w_env = eng.execute(f"w {env_file} <<1\nAPI_KEY=$zz", allow_t2=False, session_id="ev1")
+    assert w_env == "err bad_ref $zz"
+    assert env_file.read_text(encoding="utf-8") == "API_KEY=initial\n"
+
+    w_link = eng.execute(f"w {link_to_env} <<1\nAPI_KEY=$zz", allow_t2=False, session_id="ev1")
+    assert w_link == "err bad_ref $zz"
+    assert env_file.read_text(encoding="utf-8") == "API_KEY=initial\n"
+
+    p_env = eng.execute(
+        f"p {env_file} <<5\n<<<FIND\nAPI_KEY=initial\n===REPLACE\nAPI_KEY=$zz\n>>>END",
+        allow_t2=False,
+        session_id="ev1",
+    )
+    assert p_env == "err bad_ref $zz"
+    assert env_file.read_text(encoding="utf-8") == "API_KEY=initial\n"
+
+    p_link = eng.execute(
+        f"p {link_to_env} <<5\n<<<FIND\nAPI_KEY=initial\n===REPLACE\nAPI_KEY=$zz\n>>>END",
+        allow_t2=False,
+        session_id="ev1",
+    )
+    assert p_link == "err bad_ref $zz"
+    assert env_file.read_text(encoding="utf-8") == "API_KEY=initial\n"
+
+    # General source files containing lowercase $id must still succeed.
+    sh_file = root / "script.sh"
+    assert eng.execute(f"w {sh_file} <<1\necho $id", allow_t2=False, session_id="ev2").startswith("ok wrote ")
+    assert sh_file.read_text(encoding="utf-8") == "echo $id"
+    js_file = root / "app.js"
+    assert eng.execute(f"w {js_file} <<1\nconst x = '$id';", allow_t2=False, session_id="ev2").startswith("ok wrote ")
+    assert js_file.read_text(encoding="utf-8") == "const x = '$id';"
+
+
 

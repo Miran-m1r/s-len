@@ -26,6 +26,9 @@ from tokdsl.vault import UnknownAliasError, Vault, load_or_create_master_key
 _LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
 _DEFAULT_MACROS_PATH = Path(__file__).resolve().parents[2] / "spec" / "macros.toml"
 _DEFAULT_WRAP_TIMEOUT = 30
+# Unknown-alias rejection is kept narrow here because source files (.sh, .js, .php)
+# and commit/PR/regex text legitimately contain tokens like $id/$el/$vm/$tx;
+# fs.write/fs.patch enforce strict rejection specifically for .env targets in macros.py.
 _CHECK_UNKNOWN_ALIAS_MACRO_IDS: frozenset[str] = frozenset(
     {
         "os.clip_set",
@@ -404,8 +407,16 @@ class Engine:
             )
             return out
 
-        scrubbed_stdout = self.masker.scrub_output(result.stdout)
-        scrubbed_stderr = self.masker.scrub_output(result.stderr)
+        if result.already_masked:
+            scrubbed_stdout = result.stdout
+            scrubbed_stderr = result.stderr
+        else:
+            scrubbed_stdout = self.masker.mask_text(
+                self.masker.scrub_output(result.stdout), source_path=None
+            )
+            scrubbed_stderr = self.masker.mask_text(
+                self.masker.scrub_output(result.stderr), source_path=None
+            )
         raw_combined = _combine_streams(scrubbed_stdout, scrubbed_stderr)
         if result.compressor == "raw" and not result.ok and not scrubbed_stdout and scrubbed_stderr:
             compressed = f"err {result.exit_code} {scrubbed_stderr.strip()}"
@@ -570,8 +581,12 @@ class Engine:
             stdout = ""
             stderr = str(exc.strerror or exc)
 
-        scrubbed_stdout = self.masker.scrub_output(stdout)
-        scrubbed_stderr = self.masker.scrub_output(stderr)
+        scrubbed_stdout = self.masker.mask_text(
+            self.masker.scrub_output(stdout), source_path=None
+        )
+        scrubbed_stderr = self.masker.mask_text(
+            self.masker.scrub_output(stderr), source_path=None
+        )
         raw_combined = _combine_streams(scrubbed_stdout, scrubbed_stderr)
         compressed = compress_output(
             raw_combined,

@@ -176,13 +176,22 @@ def serve_stdio(engine: Engine, session_id: str | None = None) -> None:
     active_session = session_id if session_id is not None else f"mcp-{secrets.token_hex(8)}"
     out = sys.stdout
 
-    for line in sys.stdin:
-        raw = line.strip()
-        if not raw:
-            continue
+    in_stream = getattr(sys.stdin, "buffer", None)
+    if in_stream is None:
+        in_stream = sys.stdin
+
+    for raw_line in in_stream:
         try:
+            line = (
+                raw_line.decode("utf-8", errors="strict")
+                if isinstance(raw_line, (bytes, bytearray))
+                else raw_line
+            )
+            raw = line.strip()
+            if not raw:
+                continue
             req = json.loads(raw)
-        except (json.JSONDecodeError, ValueError, RecursionError):
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
             resp: dict[str, Any] | None = _error(None, _ERR_PARSE, "Parse error")
         else:
             try:
