@@ -6,6 +6,7 @@ import sqlite3
 import stat
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -13,6 +14,8 @@ import keyring
 import keyring.errors
 import pytest
 
+from tokdsl.config import load_config
+from tokdsl.masker import Masker, is_env_file, is_env_template, shannon_entropy, strip_ansi
 from tokdsl.vault import (
     AliasRecord,
     UnknownAliasError,
@@ -464,3 +467,241 @@ def test_keyring_error_fallback_holds_lock_across_concurrent_caller(
     assert kf.read_bytes() == caller1_key[0]
     assert stat.S_IMODE(kf.stat().st_mode) == 0o600
     assert base64.b64decode(store[("tokdsl-cross", "master_key")], validate=True) == caller1_key[0]
+
+
+def test_env_smart_mode_preserves_port_and_strips_ansi(tmp_path: Path):
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x03" * 32)
+    m = Masker(v, cfg)
+    raw = "\x1b[32mPORT=3000\x1b[0m\nDEBUG=true\nNODE_ENV=development\nLOG_LEVEL=info\nOPENAI_API_KEY=sk-proj-abcDEF1234567890\nDB_PASS=hunter2secret\n"
+    out = m.mask_text(raw, source_path=tmp_path / ".env")
+    assert "PORT=3000" in out
+    assert "DEBUG=true" in out
+    assert "NODE_ENV=development" in out
+    assert "LOG_LEVEL=info" in out
+    assert "\x1b[" not in out
+    assert "sk-proj-abcDEF1234567890" not in out
+    assert "hunter2secret" not in out
+    # Line numbers / unrelated "3000" must never be scrubbed
+    assert "line 3000" in m.scrub_output("error at line 3000")
+
+
+def test_env_template_exempt_unless_real_secret(tmp_path: Path):
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x04" * 32)
+    m = Masker(v, cfg)
+    tpl = "OPENAI_API_KEY=your_key_here\nDB_URL=postgres://user:pass@localhost/db\nREAL=ghp_1234567890abcdef1234567890abcdef1234\n"
+    out = m.mask_text(tpl, source_path=tmp_path / ".env.example")
+    assert "your_key_here" in out
+    assert "ghp_1234567890abcdef1234567890abcdef1234" not in out
+
+
+def test_scrub_encoded_variants(tmp_path: Path):
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x05" * 32)
+    m = Masker(v, cfg)
+    secret = "s3cr+/et=Token!99"
+    alias = v.mask_value(secret, "secret", origin_path=str(tmp_path / ".env"), origin_key="API_TOKEN")
+    b64 = base64.b64encode(secret.encode()).decode()
+    b64_url = base64.urlsafe_b64encode(secret.encode()).decode().rstrip("=")
+    quoted = urllib.parse.quote(secret, safe="")
+    scrubbed = m.scrub_output(f"raw={secret} q={quoted} b={b64} u={b64_url}")
+    for needle in (secret, quoted, b64, b64_url):
+        assert needle not in scrubbed
+    assert alias in scrubbed
+
+
+def test_env_helpers_and_entropy():
+    assert strip_ansi("\x1b[31merr\x1b[0m \x1b]0;title\x07ok") == "err ok"
+    assert is_env_file(Path("/repo/.env")) is True
+    assert is_env_file(Path("/repo/.env.local")) is True
+    assert is_env_file(Path("/repo/.env.production")) is True
+    assert is_env_file(Path("/repo/.env.example")) is False
+    assert is_env_file(Path("/repo/.env.template")) is False
+    assert is_env_file(Path("/repo/.env.sample")) is False
+    assert is_env_file(Path("/repo/config.toml")) is False
+    assert is_env_template(Path("/repo/.env.example")) is True
+    assert is_env_template(Path("/repo/.env.template")) is True
+    assert is_env_template(Path("/repo/.env.sample")) is True
+    assert is_env_template(Path("/repo/.env.local.example")) is True
+    assert is_env_template(Path("/repo/.env.example.local")) is False
+    assert is_env_template(Path("/repo/.env")) is False
+    assert shannon_entropy("") == 0.0
+    assert shannon_entropy("aaaa") == 0.0
+    assert shannon_entropy("ab") == pytest.approx(1.0)
+    assert shannon_entropy("aB3$xY9!pQ2@mN7#") >= 3.5
+
+
+def test_env_strict_mode_and_key_overrides(tmp_path: Path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        'strict_all_env_values = true\n'
+        'always_mask_keys = ["CUSTOM_FLAG"]\n'
+        'never_mask_keys = ["PUBLIC_MODE", "CUSTOM_FLAG"]\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(config_path=cfg_path, state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x0c" * 32)
+    m = Masker(v, cfg)
+    env_path = tmp_path / ".env"
+    raw = (
+        'export APP_HOST="internal.local" # host comment\n'
+        "PORT=3000\n"
+        "EMPTY=\n"
+        "QUOTED_EMPTY=\"\"\n"
+        "PUBLIC_MODE=development\n"
+        "CUSTOM_FLAG=keepme\n"
+        "SINGLE='s-val'\n"
+    )
+    out = m.mask_text(raw, source_path=env_path)
+    assert 'export APP_HOST="$' in out and '" # host comment' in out
+    assert "internal.local" not in out
+    assert "PORT=3000" not in out
+    assert "EMPTY=\n" in out
+    assert 'QUOTED_EMPTY=""\n' in out
+    assert "PUBLIC_MODE=development" in out
+    assert "CUSTOM_FLAG=keepme" in out
+    assert "SINGLE='$" in out and "s-val" not in out
+    # Verify origin_path is normalized via resolve() and authorizes file sink.
+    port_alias = v.mask_value("3000", "secret")
+    assert v.resolve_alias(port_alias, sink=f"file:{env_path.resolve()}") == "3000"
+    with pytest.raises(UnmaskDeniedError):
+        v.resolve_alias(port_alias, sink="clipboard:write")
+
+    # Smart mode respects always_mask_keys, never_mask_keys, and high entropy values.
+    smart_cfg_path = tmp_path / "smart.toml"
+    smart_cfg_path.write_text(
+        'strict_all_env_values = false\n'
+        'always_mask_keys = ["TENANT_SLUG"]\n'
+        'never_mask_keys = ["MY_TOKEN"]\n',
+        encoding="utf-8",
+    )
+    smart_cfg = load_config(
+        config_path=smart_cfg_path, state_dir=tmp_path / "smart_state", cli_roots=[tmp_path]
+    )
+    v2 = Vault(tmp_path / "smart_vault.sqlite", b"\x0d" * 32)
+    m2 = Masker(v2, smart_cfg)
+    raw2 = (
+        "TENANT_SLUG=acme\n"
+        "MY_TOKEN=local-dev-label\n"
+        "OPAQUE_VALUE=aB3xY9pQ2mN7kR4wZ8\n"
+        "PORT=3000\n"
+    )
+    out2 = m2.mask_text(raw2, source_path=env_path)
+    assert "acme" not in out2
+    assert "MY_TOKEN=local-dev-label" in out2
+    assert "aB3xY9pQ2mN7kR4wZ8" not in out2
+    assert "PORT=3000" in out2
+
+
+def test_known_credential_regexes_and_pem_multiline(tmp_path: Path):
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x0e" * 32)
+    m = Masker(v, cfg)
+    pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    text = (
+        f"key=sk-proj-abcDEF1234567890\n"
+        f"gh=ghp_1234567890abcdef1234567890abcdef1234\n"
+        f"aws=AKIAIOSFODNN7EXAMPLE\n"
+        f"jwt={jwt}\n"
+        f"hdr=Authorization: Bearer superSecretBearerToken123\n"
+        f"db=postgres://admin:s3cr3t@localhost:5432/app\n"
+        f"redis=redis://:redispass123@localhost:6379/0\n"
+        f"{pem}\n"
+    )
+    out = m.mask_text(text, source_path=tmp_path / ".env.example")
+    for secret in (
+        "sk-proj-abcDEF1234567890",
+        "ghp_1234567890abcdef1234567890abcdef1234",
+        "AKIAIOSFODNN7EXAMPLE",
+        jwt,
+        "superSecretBearerToken123",
+        "admin:s3cr3t",
+        ":redispass123",
+        "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7M",
+        "BEGIN RSA PRIVATE KEY",
+    ):
+        assert secret not in out
+    assert "Authorization: Bearer $" in out
+    assert "postgres://$" in out and "@localhost:5432/app" in out
+    assert "redis://$" in out and "@localhost:6379/0" in out
+
+    # Multi-line quoted PEM in .env preserves quotes and records origin_key.
+    env_pem = f'TLS_KEY="{pem}"\n'
+    env_path = tmp_path / ".env"
+    env_out = m.mask_text(env_pem, source_path=env_path)
+    assert env_out.startswith('TLS_KEY="$') and env_out.endswith('"\n')
+    alias = env_out.split('"')[1]
+    assert v.resolve_alias(alias, sink=f"file:{env_path.resolve()}") == pem
+
+    # Multi-line double-quoted value with escaped quote and trailing backslash scans linearly.
+    esc_val = 'line1\\"q\nline2\\\\'
+    esc_out = m.mask_text(f'CERT_SECRET="{esc_val}" # end\n', source_path=env_path)
+    assert esc_out.startswith('CERT_SECRET="$') and esc_out.endswith('" # end\n')
+    esc_alias = esc_out.split('"')[1]
+    assert v.resolve_alias(esc_alias, sink=f"file:{env_path.resolve()}") == esc_val
+
+    # Already-masked Bearer alias must not be double-masked; template prose stays intact.
+    assert m.mask_text(f"Bearer {alias}") == f"Bearer {alias}"
+    assert "task-description-long-value" in m.mask_text("task-description-long-value")
+
+
+def test_internal_identifiers_word_boundary_masking(tmp_path: Path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('internal_identifiers = ["AcmeCorp", "ProjectZephyr"]\n', encoding="utf-8")
+    cfg = load_config(config_path=cfg_path, state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x0f" * 32)
+    m = Masker(v, cfg)
+    out = m.mask_text("AcmeCorp builds ProjectZephyr; NotAcmeCorp or AcmeCorp2 stays.")
+    assert "NotAcmeCorp" in out
+    assert "AcmeCorp2" in out
+    assert "ProjectZephyr" not in out
+    assert out.startswith("$")
+    # Alias prefix protects previously emitted alias tokens.
+    existing_alias = v.mask_value("AcmeCorp", "identifier")
+    assert existing_alias in out
+
+
+def test_scrub_output_longest_first_and_unvaulted_regex(tmp_path: Path):
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x10" * 32)
+    m = Masker(v, cfg)
+    short_sec = "alphaSecret"
+    long_sec = "alphaSecretExtended99"
+    short_alias = v.mask_value(short_sec, "secret")
+    long_alias = v.mask_value(long_sec, "secret")
+    # Raw bytes yielding '+' and '/' and '=' padding in base64
+    b64_sec = "ab+cd/ef?g"
+    b64_alias = v.mask_value(b64_sec, "secret")
+    b64_std = base64.b64encode(b64_sec.encode()).decode()
+    b64_std_stripped = b64_std.rstrip("=")
+    b64_url = base64.urlsafe_b64encode(b64_sec.encode()).decode()
+    b64_url_stripped = b64_url.rstrip("=")
+
+    raw = (
+        f"\x1b[33m{long_sec}\x1b[0m {short_sec} "
+        f"{b64_std} {b64_std_stripped} {b64_url} {b64_url_stripped} "
+        f"new=ghp_000011112222333344445555666677778888 line 3000 ok=true"
+    )
+    scrubbed = m.scrub_output(raw)
+    assert "\x1b[" not in scrubbed
+    assert long_sec not in scrubbed and short_sec not in scrubbed
+    assert long_alias in scrubbed and short_alias in scrubbed
+    for variant in (b64_std, b64_std_stripped, b64_url, b64_url_stripped):
+        assert variant not in scrubbed
+    assert b64_alias in scrubbed
+    assert "ghp_000011112222333344445555666677778888" not in scrubbed
+    assert f"{long_alias} {short_alias}" in scrubbed
+    assert f"{b64_alias} {b64_alias} {b64_alias} {b64_alias}" in scrubbed
+    assert "line 3000 ok=true" in scrubbed
+    # Re-scrubbing stays stable and does not double-mask aliases.
+    assert m.scrub_output(scrubbed) == scrubbed
+    # Short secrets (< 4 chars) only scrub verbatim, not base64 variants.
+    tiny_alias = v.mask_value("abc", "secret")
+    tiny_b64 = base64.b64encode(b"abc").decode()  # "YWJj"
+    assert m.scrub_output(f"v=abc b={tiny_b64}") == f"v={tiny_alias} b={tiny_b64}"
