@@ -17,7 +17,7 @@ ALIAS_ALPHABET = string.ascii_lowercase
 ALIAS_PROBES = ["ab", "cd", "ef", "mn", "pr", "qz", "vx", "wt"]
 ALL_LEN2_PAIRS = ["".join(pair) for pair in itertools.product(ALIAS_ALPHABET, repeat=2)]
 
-PRIMARY_SCORER_ORDER = ("o200k_base", "ctok_4.7", "single_digit_proxy")
+PRIMARY_SCORER_ORDER = ("o200k_base", "ctok_4.7", "ctok_4.8", "single_digit_proxy")
 
 CANDIDATE_PREFIXES = ["$", "@", "%", "#", "~", ":", "=", "_", "k", "s", "v", "k_", "§"]
 COLLISION_FREE_SIGILS = ("$", "@")
@@ -30,7 +30,7 @@ PREFIX_REJECTION_REASONS: dict[str, str] = {
     "_": "collides with private identifiers (_id, _db, _tmp)",
     "=": "collides with assignment syntax",
     ":": "collides with path:line, host:port, and URL syntax",
-    "~": "collides with home directory ~/path and scores 4 tokens on ctok_4.7",
+    "~": "collides with home directory ~/path",
     "%": "collides with URL-encoding (%20) and format specifiers",
     "#": "collides with comments, fragments, and markdown headings",
 }
@@ -346,6 +346,7 @@ def _select_opcodes(
     scores_map = score_candidates(all_candidates, scorers)
 
     selected: dict[str, dict[str, object]] = {}
+    used_tokens: set[str] = set()
     for op_id, cands in OPCODE_CANDIDATES.items():
         ascii_cands = [cand for cand in cands if cand.isascii()]
         if not ascii_cands:
@@ -357,33 +358,65 @@ def _select_opcodes(
             mean = sum(s[name] for name in primary) / len(primary)
             return worst, mean
 
-        # Keep canonical op name whenever it meets the <= 2 token cap across primary scorers.
-        canon_worst, canon_mean = stats(op_id)
-        if op_id.isascii() and canon_worst <= 2:
-            chosen, worst, mean = op_id, canon_worst, canon_mean
-        else:
-            viable = [
-                (stats(cand)[0], stats(cand)[1], len(cand), cand)
-                for cand in ascii_cands
-                if stats(cand)[0] <= 2
-            ]
-            if not viable:
-                raise ValueError(
-                    f"Opcode {op_id!r} has no ASCII candidate <= 2 tokens across {primary}: "
-                    f"{ {c: scores_map[c] for c in ascii_cands} }"
-                )
-            worst, mean, _length, chosen = min(viable)
+        viable = [
+            (
+                stats(cand)[0],
+                stats(cand)[1],
+                0 if cand == op_id else 1,
+                len(cand),
+                cand,
+            )
+            for cand in ascii_cands
+            if cand not in used_tokens and stats(cand)[0] <= 2
+        ]
+        if not viable:
+            raise ValueError(
+                f"Opcode {op_id!r} has no unused ASCII candidate <= 2 tokens across {primary}: "
+                f"{ {c: scores_map[c] for c in ascii_cands} }"
+            )
+        worst, mean, _is_not_canon, _length, chosen = min(viable)
+        used_tokens.add(chosen)
 
         selected[op_id] = {
             "token": chosen,
             "canonical": op_id,
-            "replaced_due_to_cap": chosen != op_id,
+            "replaced_due_to_cap": op_id.isascii() and stats(op_id)[0] > 2,
             "worst_case": worst,
             "mean_primary": round(mean, 3),
             "scores": scores_map[chosen],
         }
 
     return selected, scores_map
+
+
+def _build_alias_prefix_note(alias_scheme: dict[str, object], primary: list[str]) -> str:
+    comp = alias_scheme["prefix_comparison"]
+    punct_sigils = ("$", "@", "%", "#", "_", ":", "=", "~")
+
+    def sig(prefix: str) -> tuple[tuple[str, int, float], ...]:
+        entry = comp[prefix]
+        cmax = entry["context_max_tokens_len2_by_scorer"]
+        cmean = entry["context_mean_tokens_len2_by_scorer"]
+        return tuple((name, cmax[name], cmean[name]) for name in primary)
+
+    def fmt(signature: tuple[tuple[str, int, float], ...]) -> str:
+        return "; ".join(f"{name} max {mx} / mean {mn:.3f}" for name, mx, mn in signature)
+
+    groups: dict[tuple[tuple[str, int, float], ...], list[str]] = {}
+    for pfx in punct_sigils:
+        if pfx in comp:
+            groups.setdefault(sig(pfx), []).append(pfx)
+
+    parts = [
+        f"{', '.join(pfxs)} ({fmt(signature)})"
+        for signature, pfxs in groups.items()
+    ]
+    return (
+        "In DSL context ('r <pfx><xx>'), ASCII punctuation sigil groups scored: "
+        + " | ".join(parts)
+        + f". Selected '{alias_scheme['alias_prefix']}' for secret aliases and "
+        + f"'{alias_scheme['ref_prefix']}' for LZ77 refs as collision-free ASCII sigils."
+    )
 
 
 def generate_token_matrix(output_path: Path, use_hf: bool = False) -> dict:
@@ -397,22 +430,28 @@ def generate_token_matrix(output_path: Path, use_hf: bool = False) -> dict:
     separator_scores = score_candidates(SEPARATORS, scorers)
     expensive_scores = score_candidates(EXPENSIVE_TERMS, scorers)
 
-    replaced = {
+    replaced_for_cap = {
         op_id: entry["token"]
         for op_id, entry in opcodes.items()
         if entry["replaced_due_to_cap"]
     }
-    if replaced:
+    replaced_for_cost = {
+        op_id: entry["token"]
+        for op_id, entry in opcodes.items()
+        if entry["token"] != op_id and not entry["replaced_due_to_cap"]
+    }
+    all_replaced = {
+        op_id: entry["token"]
+        for op_id, entry in opcodes.items()
+        if entry["token"] != op_id
+    }
+    if all_replaced:
         notes["opcode_replacements"] = (
-            "Replaced canonical opcodes that exceeded 2 tokens on primary scorers "
-            f"{primary}: {replaced}"
+            f"Minimized opcodes across primary scorers {primary}: {all_replaced} "
+            f"(replaced for <=2 cap: {replaced_for_cap}; "
+            f"replaced for lower worst-case/mean: {replaced_for_cost})"
         )
-    if "ctok_4.7" in scorers:
-        notes["alias_prefix_note"] = (
-            "In DSL context ('r <pfx><xx>'), all ASCII punctuation sigils ($, @, %, #, _, :, =) "
-            "tie identically (o200k_base max 3 / mean 2.04; ctok_4.7 max 3 / mean 3.00). "
-            "Selected '$' for secret aliases and '@' for LZ77 refs as collision-free ASCII sigils."
-        )
+    notes["alias_prefix_note"] = _build_alias_prefix_note(alias_scheme, primary)
 
     matrix: dict[str, object] = {
         "scorers": list(scorers.keys()),

@@ -1,10 +1,50 @@
+import json
 from pathlib import Path
+
 from tokdsl.tokenizer_bench import (
+    OPCODE_CANDIDATES,
     generate_token_matrix,
     load_scorers,
     pick_best_alias_scheme,
     score_candidates,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _assert_opcode_matrix_invariants(matrix: dict) -> None:
+    primary = matrix["primary_scorers"]
+    opcodes = matrix["opcodes"]
+    cand_scores = matrix["candidate_scores"]["opcodes"]
+
+    chosen_tokens = [entry["token"] for entry in opcodes.values()]
+    assert len(chosen_tokens) == len(set(chosen_tokens)), "duplicate opcode tokens chosen"
+
+    for op_id, entry in opcodes.items():
+        token = entry["token"]
+        assert token.isascii(), f"{op_id} chose non-ASCII token: {entry}"
+        assert entry["worst_case"] <= 2, f"{op_id} exceeded 2 tokens: {entry}"
+        for scorer_name in primary:
+            assert entry["scores"][scorer_name] <= 2, (
+                f"{op_id} ({token}) exceeded 2 tokens on {scorer_name}: {entry['scores']}"
+            )
+
+        chosen_key = (
+            max(entry["scores"][name] for name in primary),
+            sum(entry["scores"][name] for name in primary) / len(primary),
+        )
+        other_chosen = set(chosen_tokens) - {token}
+        for cand in OPCODE_CANDIDATES[op_id]:
+            if not cand.isascii() or cand in other_chosen:
+                continue
+            cs = cand_scores[cand]
+            cand_key = (
+                max(cs[name] for name in primary),
+                sum(cs[name] for name in primary) / len(primary),
+            )
+            assert cand_key >= chosen_key, (
+                f"{op_id} chose {token!r} {chosen_key} but unused {cand!r} is cheaper {cand_key}"
+            )
 
 
 def test_scorers_include_required_baselines():
@@ -24,14 +64,12 @@ def test_score_candidates_and_alias_scheme():
     assert alias["alias_prefix"].isascii() and len(alias["alias_prefix"]) > 0
     assert alias["ref_prefix"].isascii() and len(alias["ref_prefix"]) > 0
     assert alias["alias_prefix"] != alias["ref_prefix"]
-    assert alias["max_tokens_len2_by_scorer"]["o200k_base"] <= 3
-    assert alias["max_tokens_len2_by_scorer"]["single_digit_proxy"] <= 3
+    # Across all 676 two-letter pairs, 10 rare pairs hit 3 tokens on o200k_base/single_digit_proxy
+    # for '$', and ctok_4.7/4.8 (partial 15,283-piece vocab) splits every non-empty ASCII sigil
+    # + 2-letter alias to 3 tokens (4 for '~'), so max_tokens_len2 == 3 is mathematically unavoidable.
+    assert alias["max_tokens_len2"] <= 3
     assert alias["probe_max_tokens_len2_by_scorer"]["o200k_base"] <= 2
     assert alias["probe_max_tokens_len2_by_scorer"]["single_digit_proxy"] <= 2
-    # ctok 4.7 uses a 15,283-piece partial vocabulary where every non-empty ASCII
-    # sigil + 2-letter alias scores 3 tokens; without ctok, probe max is <= 2.
-    expected_probe_max = 3 if "ctok_4.7" in scorers else 2
-    assert alias["probe_max_tokens_len2"] <= expected_probe_max
 
 
 def test_generate_token_matrix_enforces_core_opcode_cap(tmp_path: Path):
@@ -51,15 +89,25 @@ def test_generate_token_matrix_enforces_core_opcode_cap(tmp_path: Path):
     ):
         assert key in matrix
     assert set(matrix["tool_names"].keys()) == {"x", "x2", "h"}
-    for op_id, entry in matrix["opcodes"].items():
-        assert entry["token"].isascii(), f"{op_id} chose non-ASCII token: {entry}"
-        assert entry["worst_case"] <= 2, f"{op_id} exceeded 2 tokens: {entry}"
-    # If ctok_4.7 is installed, pkg and clipg must fall back cleanly within <= 2.
+    if "ctok_4.8" in matrix["scorers"]:
+        assert "ctok_4.8" in matrix["primary_scorers"]
+    _assert_opcode_matrix_invariants(matrix)
+
     if "ctok_4.7" in matrix["scorers"]:
         assert matrix["opcodes"]["pkg"]["token"] != "pkg"
         assert matrix["opcodes"]["clipg"]["token"] != "clipg"
-        assert matrix["opcodes"]["pkg"]["worst_case"] <= 2
-        assert matrix["opcodes"]["clipg"]["worst_case"] <= 2
-    else:
-        assert matrix["opcodes"]["pkg"]["token"] == "pkg"
-        assert matrix["opcodes"]["clipg"]["token"] == "clipg"
+        assert matrix["opcodes"]["tst"]["token"] == "t"
+        assert matrix["opcodes"]["bld"]["token"] == "b"
+        assert matrix["opcodes"]["rm"]["token"] == "del"
+        assert matrix["opcodes"]["envn"]["token"] == "env"
+
+
+def test_committed_spec_tokens_json_matches_generator(tmp_path: Path):
+    spec_path = REPO_ROOT / "spec" / "tokens.json"
+    assert spec_path.exists()
+    on_disk = json.loads(spec_path.read_text(encoding="utf-8"))
+    _assert_opcode_matrix_invariants(on_disk)
+
+    regenerated = generate_token_matrix(tmp_path / "regen.json", use_hf=False)
+    if regenerated["scorers"] == on_disk["scorers"]:
+        assert on_disk == regenerated
