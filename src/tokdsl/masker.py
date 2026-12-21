@@ -38,7 +38,7 @@ _URL_CREDS_RE = re.compile(
 )
 _BEARER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(Bearer[ \t]+)([A-Za-z0-9._~+/=-]{7,}[A-Za-z0-9_~+/=-])"
-    r"(?![A-Za-z0-9_~+/=-]|\.[A-Za-z0-9._~+/=-])"
+    r"(?![A-Za-z0-9_~+/=-]|\.+[A-Za-z0-9_~+/=-])"
 )
 _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])"),
@@ -320,8 +320,9 @@ class Masker:
             for variant in _encoded_variants(value):
                 variant_to_alias.setdefault(variant, alias)
 
+        known_aliases = {alias for alias, _ in secrets}
         preserve_aliases = sorted(
-            {tok for tok in self._vault.find_aliases_in_text(result) if self._vault.has_alias(tok)},
+            {tok for tok in self._vault.find_aliases_in_text(result) if tok in known_aliases},
             key=len,
             reverse=True,
         )

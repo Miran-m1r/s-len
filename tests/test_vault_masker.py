@@ -650,14 +650,18 @@ def test_known_credential_regexes_and_pem_multiline(tmp_path: Path):
     assert m.mask_text(f"Bearer {alias}") == f"Bearer {alias}"
     assert "task-description-long-value" in m.mask_text("task-description-long-value")
 
-    # Trailing periods after Bearer tokens (plain, dotted JWT, and in .env.example) stay outside.
-    plain_bearer = m.mask_text("Authorization: Bearer superSecretToken123.")
-    assert "superSecretToken123" not in plain_bearer
-    assert plain_bearer.startswith("Authorization: Bearer $") and plain_bearer.endswith(".")
+    # Trailing periods (single and repeated) after Bearer tokens stay outside; internal dots stay in.
+    for suffix in (".", "..", "..."):
+        plain_bearer = m.mask_text(f"Authorization: Bearer superSecretToken123{suffix}")
+        assert "superSecretToken123" not in plain_bearer
+        assert plain_bearer.startswith("Authorization: Bearer $") and plain_bearer.endswith(suffix)
 
-    jwt_bearer = m.mask_text(f"Authorization: Bearer {jwt}.")
-    assert jwt not in jwt_bearer
-    assert jwt_bearer.startswith("Authorization: Bearer $") and jwt_bearer.endswith(".")
+        jwt_bearer = m.mask_text(f"Authorization: Bearer {jwt}{suffix}")
+        assert jwt not in jwt_bearer
+        assert jwt_bearer.startswith("Authorization: Bearer $") and jwt_bearer.endswith(suffix)
+
+    internal_dots = m.mask_text("Authorization: Bearer abcd..efgh")
+    assert "abcd..efgh" not in internal_dots and ".." not in internal_dots
 
     tpl_bearer = m.mask_text(
         "HDR=Bearer myBearerSecret99.\n",
