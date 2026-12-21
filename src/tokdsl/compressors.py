@@ -48,8 +48,6 @@ _LIB_PATH_PREFIXES: tuple[str, ...] = (
     "node_modules/",
     ".pyenv/versions/",
     "<frozen ",
-    "node:",
-    "internal/",
 )
 _STDLIB_PATH_RE = re.compile(
     r"/(?:usr|opt|lib|lib64|Library|System)(?:/[^/]+)*/"
@@ -79,7 +77,7 @@ _CARGO_SUMMARY_RE = re.compile(r"^\s*test result:\s+")
 _GO_RUN_RE = re.compile(r"^\s*=== RUN\s+")
 _GO_PASS_RE = re.compile(r"^\s*---\s+PASS:\s+")
 _GO_FAIL_RE = re.compile(r"^\s*---\s+FAIL:\s+")
-_GO_SUMMARY_RE = re.compile(r"^(?:(?:ok|FAIL)\t\S+|(?:PASS|FAIL)\s*$)")
+_GO_SUMMARY_RE = re.compile(r"^(?:(?:ok *\t|FAIL\t)\S+|(?:PASS|FAIL)\s*$)")
 
 _BUILD_TSC_RE = re.compile(
     r"^(?P<file>[^\s()]+)\((?P<line>\d+),(?P<col>\d+)\):\s*(?P<rest>(?:error|warning)\b.*)$"
@@ -179,9 +177,13 @@ def _stdlib_prefixes() -> tuple[str, ...]:
 _STDLIB_PREFIXES = _stdlib_prefixes()
 
 
-def _is_lib_frame(path: str) -> bool:
+def _is_lib_frame(path: str, *, from_root: bool, lang: str) -> bool:
     check = path.removeprefix("file://")
     if check.startswith(_LIB_PATH_PREFIXES):
+        return True
+    if lang == "js" and (
+        check.startswith("node:") or (not from_root and check.startswith("internal/"))
+    ):
         return True
     if any(marker in check for marker in _LIB_PATH_SUBSTRINGS):
         return True
@@ -336,9 +338,11 @@ def _compress_traceback(
             lineno = py_match.group("line")
             fn = py_match.group("fn")
             folded = _fold_roots(path, roots)
-            check_path = _fold_roots(path.removeprefix("file://"), roots)
+            raw_stripped = path.removeprefix("file://")
+            check_path = _fold_roots(raw_stripped, roots)
+            was_folded = check_path != raw_stripped
             in_py_frame = True
-            if _is_lib_frame(check_path):
+            if _is_lib_frame(check_path, from_root=was_folded, lang="python"):
                 py_frame_is_lib = True
                 lib_lines.append(line)
                 lib_count += 1
@@ -362,8 +366,10 @@ def _compress_traceback(
         js_match = _JS_FRAME_PAREN_RE.match(line)
         if js_match is not None:
             path = js_match.group("path")
-            check_path = _fold_roots(path.removeprefix("file://"), roots)
-            if _is_lib_frame(check_path):
+            raw_stripped = path.removeprefix("file://")
+            check_path = _fold_roots(raw_stripped, roots)
+            was_folded = check_path != raw_stripped
+            if _is_lib_frame(check_path, from_root=was_folded, lang="js"):
                 lib_lines.append(line)
                 lib_count += 1
             else:
@@ -376,8 +382,10 @@ def _compress_traceback(
         js_bare = _JS_FRAME_BARE_RE.match(line)
         if js_bare is not None:
             path = js_bare.group("path")
-            check_path = _fold_roots(path.removeprefix("file://"), roots)
-            if _is_lib_frame(check_path):
+            raw_stripped = path.removeprefix("file://")
+            check_path = _fold_roots(raw_stripped, roots)
+            was_folded = check_path != raw_stripped
+            if _is_lib_frame(check_path, from_root=was_folded, lang="js"):
                 lib_lines.append(line)
                 lib_count += 1
             else:
@@ -408,19 +416,17 @@ def _compress_test(
     in_jest_failure = False
 
     for line in lines:
-        if _PYTEST_SUMMARY_RE.match(line):
+        if go_buffer is None and _PYTEST_SUMMARY_RE.match(line):
             in_pytest_failure = False
-            in_cargo_failure = False
-            in_jest_failure = False
             out.append(_fold_roots(line, roots))
             continue
 
-        if _CARGO_SUMMARY_RE.match(line):
+        if go_buffer is None and _CARGO_SUMMARY_RE.match(line):
             in_cargo_failure = False
             out.append(_fold_roots(line, roots))
             continue
 
-        if _JEST_SUMMARY_RE.match(line):
+        if go_buffer is None and _JEST_SUMMARY_RE.match(line):
             in_jest_failure = False
             out.append(_fold_roots(line, roots))
             continue

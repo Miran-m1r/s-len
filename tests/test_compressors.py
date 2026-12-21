@@ -393,6 +393,81 @@ def test_compress_test_go_buffer_ignores_embedded_failure_headers(tmp_path: Path
     assert "=== FAILURES ===" in archived
 
 
+def test_compress_test_go_buffer_ignores_embedded_summaries(tmp_path: Path):
+    s = SessionStore(tmp_path / "sess", "s_go_sum")
+    raw = (
+        "=== RUN   TestPassWithSummary\n"
+        "    Time: 12ms\n"
+        "=== 1 passed ===\n"
+        "--- PASS: TestPassWithSummary (0.00s)\n"
+        "=== RUN   TestFailWithSummary\n"
+        "    Time: 12ms\n"
+        "=== 1 passed ===\n"
+        "    err_test.go:19: got 500 want 200\n"
+        "--- FAIL: TestFailWithSummary (0.01s)\n"
+        "FAIL\n"
+        "FAIL\tgithub.com/org/pkg\t0.012s\n"
+    )
+    out = compress_output(raw, "test", session=s)
+    assert "TestPassWithSummary" not in out
+    assert out.startswith(
+        "=== RUN   TestFailWithSummary\n"
+        "    Time: 12ms\n"
+        "=== 1 passed ===\n"
+        "    err_test.go:19: got 500 want 200\n"
+        "--- FAIL: TestFailWithSummary (0.01s)\n"
+        "FAIL\n"
+        "FAIL\tgithub.com/org/pkg\t0.012s\n"
+    )
+    assert "4 lines -> slice:a" in out
+    archived = s.get_slice("a")
+    assert "TestPassWithSummary" in archived
+    assert "    Time: 12ms" in archived
+    assert "=== 1 passed ===" in archived
+
+
+def test_compress_test_go_ok_spaces_tab_boundary():
+    raw = (
+        "=== RUN   TestOrphan\n"
+        "    pkg_test.go:5: note\n"
+        "ok  \tgithub.com/org/pkg\t0.004s\n"
+        "=== FAILURES ===\n"
+        "=== RUN   TestInsidePytest\n"
+        "--- PASS: TestInsidePytest (0.00s)\n"
+        "=== 1 failed in 0.10s ===\n"
+    )
+    out = compress_output(raw, "test")
+    assert out == raw.rstrip("\n")
+
+
+def test_compress_test_cargo_failure_ignores_pytest_summary():
+    raw = (
+        "running 2 tests\n"
+        "test math::add ... ok\n"
+        "test comp::keeps_pytest_summary ... FAILED\n"
+        "failures:\n"
+        "---- comp::keeps_pytest_summary stdout ----\n"
+        "=== 1 failed in 0.10s ===\n"
+        "=== RUN   TestInCargo\n"
+        "--- PASS: TestInCargo (0.00s)\n"
+        "PASS\n"
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored\n"
+    )
+    out = compress_output(raw, "test")
+    assert "test math::add ... ok" not in out
+    assert out.startswith(
+        "running 2 tests\n"
+        "test comp::keeps_pytest_summary ... FAILED\n"
+        "failures:\n"
+        "---- comp::keeps_pytest_summary stdout ----\n"
+        "=== 1 failed in 0.10s ===\n"
+        "=== RUN   TestInCargo\n"
+        "--- PASS: TestInCargo (0.00s)\n"
+        "PASS\n"
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored\n"
+    )
+
+
 def test_compress_traceback_folds_root_before_lib_detection(tmp_path: Path):
     s = SessionStore(tmp_path / "sess", "s_venv_root")
     tb = (
@@ -422,6 +497,37 @@ def test_compress_traceback_folds_root_before_lib_detection(tmp_path: Path):
     assert "at handler (file:///tmp/venv/myrepo/src/web.ts:10:2)" in out_js
     assert "1 lib frame -> slice:b" in out_js
     assert "node_modules/pkg/index.js" in s.get_slice("b")
+
+
+def test_compress_traceback_internal_under_root_vs_bare_node_core(tmp_path: Path):
+    s = SessionStore(tmp_path / "sess", "s_internal")
+    py_tb = (
+        "Traceback (most recent call last):\n"
+        '  File "/repo/internal/auth.py", line 14, in check\n'
+        "    verify()\n"
+        '  File "/repo/.venv/lib/python3.12/site-packages/pkg/mod.py", line 8, in verify\n'
+        "    raise ValueError()\n"
+        "ValueError: bad\n"
+    )
+    out_py = compress_output(py_tb, "traceback", session=s, trusted_roots=(Path("/repo"),))
+    assert "internal/auth.py:14 in check" in out_py
+    assert "1 lib frame -> slice:a" in out_py
+    assert "pkg/mod.py" in s.get_slice("a")
+
+    js_tb = (
+        "Error: boom\n"
+        "    at handle (/repo/internal/web.ts:22:3)\n"
+        "    at Module._load (internal/modules/cjs/loader.js:800:12)\n"
+        "    at next (node:internal/process/task_queues:95:5)\n"
+        "    at wrap (/repo/node_modules/express/index.js:5:1)\n"
+    )
+    out_js = compress_output(js_tb, "traceback", session=s, trusted_roots=(Path("/repo"),))
+    assert "at handle (internal/web.ts:22:3)" in out_js
+    assert "3 lib frames -> slice:b" in out_js
+    archived_js = s.get_slice("b")
+    assert "internal/modules/cjs/loader.js" in archived_js
+    assert "node:internal/process/task_queues" in archived_js
+    assert "node_modules/express/index.js" in archived_js
 
 
 def test_compress_build_groups_errors_by_file_and_strips_progress(tmp_path: Path):
