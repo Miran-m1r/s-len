@@ -7,12 +7,14 @@ import fcntl
 import os
 import re
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_LOCK_MAX_RETRIES = 16
 
 
 def _index_to_slice_id(index: int) -> str:
@@ -74,15 +76,40 @@ class SessionStore:
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
+        fd: int | None = None
+        for _ in range(_LOCK_MAX_RETRIES):
+            try:
+                candidate = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise ValueError(f"session lock file must not be a symlink: {self.lock_path}") from exc
+                raise
+            acquired = False
+            try:
+                os.fchmod(candidate, 0o600)
+                fcntl.flock(candidate, fcntl.LOCK_EX)
+                acquired = True
+                try:
+                    st = os.lstat(self.lock_path)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    raise ValueError(f"session lock file must not be a symlink: {self.lock_path}")
+                fst = os.fstat(candidate)
+                if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                    continue
+                fd = candidate
+                break
+            finally:
+                if fd is None:
+                    try:
+                        if acquired:
+                            fcntl.flock(candidate, fcntl.LOCK_UN)
+                    finally:
+                        os.close(candidate)
+        if fd is None:
+            raise RuntimeError(f"Failed to acquire stable lock file: {self.lock_path}")
         try:
-            fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError(f"session lock file must not be a symlink: {self.lock_path}") from exc
-            raise
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
             try:
@@ -220,11 +247,18 @@ class SessionStore:
 
     def prune_expired(self) -> int:
         cutoff = time.time() - self.ttl_seconds
+        try:
+            self_st: os.stat_result | None = self.db_path.lstat()
+        except FileNotFoundError:
+            self_st = None
         removed = 0
         for entry in list(self.session_dir.glob("*.sqlite")):
             if entry.name == self.db_path.name:
                 continue
             try:
+                entry_st = entry.lstat()
+                if self_st is not None and os.path.samestat(entry_st, self_st):
+                    continue
                 if self._latest_mtime(entry) >= cutoff:
                     continue
             except FileNotFoundError:
@@ -232,32 +266,49 @@ class SessionStore:
 
             stem = entry.name.removesuffix(".sqlite")
             lock_path = self.session_dir / f"{stem}.lock"
-            if lock_path.exists() and not lock_path.is_symlink():
-                try:
-                    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
-                except OSError:
-                    continue
-                try:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        continue
-                    try:
-                        if self._latest_mtime(entry) >= cutoff:
-                            continue
-                    except FileNotFoundError:
-                        continue
-                    if self._unlink_session_files(entry, lock_path):
-                        removed += 1
-                finally:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                    os.close(fd)
-            else:
+            try:
+                fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+            except FileNotFoundError:
                 if self._unlink_session_files(entry, None):
                     removed += 1
+                continue
+            except OSError:
+                # Includes ELOOP for symlinked lock files; never prune unlocked.
+                continue
+
+            acquired = False
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                except BlockingIOError:
+                    continue
+                try:
+                    lock_st = os.lstat(lock_path)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(lock_st.st_mode):
+                    continue
+                fst = os.fstat(fd)
+                if (fst.st_dev, fst.st_ino) != (lock_st.st_dev, lock_st.st_ino):
+                    continue
+                try:
+                    entry_st = entry.lstat()
+                    if self_st is not None and os.path.samestat(entry_st, self_st):
+                        continue
+                    if self._latest_mtime(entry) >= cutoff:
+                        continue
+                except FileNotFoundError:
+                    continue
+                if self._unlink_session_files(entry, lock_path):
+                    removed += 1
+            finally:
+                try:
+                    if acquired:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
         return removed
 
     @staticmethod

@@ -206,3 +206,92 @@ def test_session_prune_cleans_sidecars_and_skips_active(tmp_path: Path):
     assert not stale_wal.exists()
     assert not stale_shm.exists()
     assert not stale_lock.exists()
+
+
+def test_load_config_rejects_empty_root_and_unknown_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    cfg_file = tmp_path / "config.toml"
+
+    for bad_root in ("", "   "):
+        cfg_file.write_text(f'trusted_roots = ["{bad_root}"]\n')
+        with pytest.raises(ValueError, match="trusted_roots"):
+            load_config(config_path=cfg_file, state_dir=tmp_path / "state")
+
+    cfg_file.write_text("trusted_roots = []\n")
+    with pytest.raises(ValueError, match="CLI root"):
+        load_config(config_path=cfg_file, cli_roots=[Path("   ")], state_dir=tmp_path / "state")
+
+    # Explicit Path(".") via CLI stays allowed (not rejected as empty).
+    monkeypatch.chdir(tmp_path)
+    cfg = load_config(config_path=cfg_file, cli_roots=[Path(".")], state_dir=tmp_path / "state")
+    assert cfg.trusted_roots == (tmp_path.resolve(),)
+
+    cfg_file.write_text("trusted_roots = []\nbogus_option = true\n")
+    with pytest.raises(ValueError, match="bogus_option"):
+        load_config(config_path=cfg_file, state_dir=tmp_path / "state")
+
+
+def test_prune_skips_symlink_lock_and_samefile_case_collision(tmp_path: Path):
+    sdir = tmp_path / "sessions"
+    store = SessionStore(sdir, "Active", ttl_seconds=60)
+    store.set_def("k", "v")
+    old_time = time.time() - 120
+    os.utime(sdir / "Active.sqlite", (old_time, old_time))
+
+    # Hardlink alias shares the same inode as Active.sqlite (and simulates APFS case alias
+    # regardless of host filesystem case sensitivity).
+    alias_db = sdir / "alias.sqlite"
+    os.link(sdir / "Active.sqlite", alias_db)
+
+    # Regular-target symlinked lock file: must NOT fall back to unlocked pruning.
+    sym_db = sdir / "sym_target.sqlite"
+    sym_db.write_bytes(b"")
+    os.utime(sym_db, (old_time, old_time))
+    target_file = tmp_path / "real.lock"
+    target_file.write_bytes(b"keep")
+    (sdir / "sym_target.lock").symlink_to(target_file)
+
+    # Dangling symlinked lock file: must also be skipped, never treated as missing.
+    dangling_db = sdir / "sym_dangling.sqlite"
+    dangling_db.write_bytes(b"")
+    os.utime(dangling_db, (old_time, old_time))
+    (sdir / "sym_dangling.lock").symlink_to(tmp_path / "nonexistent.lock")
+
+    assert store.prune_expired() == 0
+    assert (sdir / "Active.sqlite").exists()
+    assert alias_db.exists()
+    assert sym_db.exists()
+    assert target_file.exists()
+    assert dangling_db.exists()
+
+
+def test_locked_retries_after_lock_unlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import fcntl
+
+    sdir = tmp_path / "sessions"
+    store = SessionStore(sdir, "race")
+    real_flock = fcntl.flock
+    attempts = 0
+    observed_inodes: list[int] = []
+
+    def flaky_flock(fd: int, operation: int) -> None:
+        nonlocal attempts
+        real_flock(fd, operation)
+        if operation == fcntl.LOCK_EX:
+            attempts += 1
+            observed_inodes.append(os.fstat(fd).st_ino)
+            if attempts == 1:
+                # Simulate prune_expired() unlinking and another process recreating lock_path.
+                store.lock_path.unlink()
+                replacement_fd = os.open(
+                    store.lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+                )
+                os.close(replacement_fd)
+
+    monkeypatch.setattr(fcntl, "flock", flaky_flock)
+    with store._locked():
+        current_ino = os.lstat(store.lock_path).st_ino
+        assert attempts == 2
+        assert observed_inodes[1] == current_ino
+        assert observed_inodes[0] != observed_inodes[1]

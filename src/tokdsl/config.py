@@ -11,6 +11,20 @@ from typing import Any
 
 DEFAULT_SAFE_RAW_CMDS: tuple[str, ...] = ("echo", "pwd", "which", "uname", "date", "wc")
 DEFAULT_SESSION_TTL_SECONDS = 86400
+_KNOWN_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "trusted_roots",
+        "strict_all_env_values",
+        "always_mask_keys",
+        "never_mask_keys",
+        "internal_identifiers",
+        "allowed_apps",
+        "allowed_http_hosts",
+        "safe_raw_cmds",
+        "static_t2_allowlist",
+        "session_ttl_seconds",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -114,6 +128,10 @@ def load_config(
         data = _read_toml_no_symlink(raw_cfg_path)
         resolved_cfg_dir = raw_cfg_path.parent.resolve()
 
+    unknown_keys = sorted(set(data) - _KNOWN_CONFIG_KEYS)
+    if unknown_keys:
+        raise ValueError(f"Unknown config field(s): {', '.join(unknown_keys)}")
+
     key_file = resolved_cfg_dir / "master.key"
     _check_not_symlink(key_file, "key_file")
 
@@ -126,9 +144,16 @@ def load_config(
     resolved_state_dir = raw_state_dir.resolve()
 
     toml_roots = _get_str_tuple(data, "trusted_roots")
+    for root in toml_roots:
+        if not root.strip():
+            raise ValueError("Config field 'trusted_roots' entries must be non-empty paths")
+
     combined_roots: list[Path] = []
     if cli_roots:
-        combined_roots.extend(Path(root).expanduser().resolve() for root in cli_roots)
+        for root in cli_roots:
+            if not str(root).strip():
+                raise ValueError("CLI root entries must be non-empty paths")
+            combined_roots.append(Path(root).expanduser().resolve())
     combined_roots.extend(Path(root).expanduser().resolve() for root in toml_roots)
     trusted_roots = tuple(dict.fromkeys(combined_roots))
 
