@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tokdsl.config import Config
-from tokdsl.masker import Masker, is_env_file
+from tokdsl.masker import Masker, is_env_file, is_env_template
 from tokdsl.vault import UnmaskDeniedError, Vault
 
 PATCH_FIND_MARKER = "<<<FIND"
@@ -254,14 +255,13 @@ def _is_statically_allowlisted(
     allowlist: tuple[str, ...],
 ) -> bool:
     for raw_entry in allowlist:
-        tokens = raw_entry.strip().split()
+        try:
+            tokens = tuple(shlex.split(raw_entry.strip()))
+        except ValueError:
+            continue
         if not tokens:
             continue
-        head = tokens[0]
-        if head not in (spec.op, spec.id):
-            continue
-        prefix = tuple(tokens[1:])
-        if len(args) >= len(prefix) and args[: len(prefix)] == prefix:
+        if tokens == (spec.op, *args) or tokens == (spec.id, *args):
             return True
     return False
 
@@ -497,8 +497,8 @@ def _run_argv(
     stdout = proc.stdout
     stderr = proc.stderr
     if masker is not None:
-        stdout = masker.mask_text(stdout)
-        stderr = masker.mask_text(stderr)
+        stdout = masker.mask_text(masker.scrub_output(stdout))
+        stderr = masker.mask_text(masker.scrub_output(stderr))
     return MacroResult(
         ok=proc.returncode == 0,
         exit_code=proc.returncode,
@@ -907,34 +907,58 @@ def _handle_fs_tree(ctx: _ExecCtx) -> MacroResult:
     )
 
 
-def _mask_grep_output(
-    text: str,
-    base_dir: Path,
-    candidate: Path,
-    is_single_file: bool,
-    masker: Masker,
-) -> str:
+def _mask_grep_output(text: str, masker: Masker) -> str:
     masked_lines: list[str] = []
     for line in text.splitlines():
-        parts = line.split(":", 2)
-        if len(parts) == 3 and parts[1].isdigit():
-            rel_path, lineno, content = parts
-            if is_single_file:
-                file_candidate = candidate
-            else:
-                file_candidate = Path(rel_path)
-                if not file_candidate.is_absolute():
-                    file_candidate = base_dir / file_candidate
-            if is_env_file(file_candidate) or is_env_file(file_candidate.resolve(strict=False)):
-                content = masker.mask_text(content, source_path=file_candidate)
-            else:
-                content = masker.mask_text(content)
-            masked_lines.append(f"{rel_path}:{lineno}:{content}")
-            continue
-        masked_lines.append(
-            masker.mask_text(line, source_path=candidate if is_single_file else None)
-        )
+        if "\x00" in line:
+            rel_path, rest = line.split("\x00", 1)
+            lineno, sep, content = rest.partition(":")
+            if sep and lineno.isdigit():
+                clean = masker.mask_text(masker.scrub_output(content))
+                masked_lines.append(f"{rel_path}:{lineno}:{clean}")
+                continue
+        masked_lines.append(masker.mask_text(masker.scrub_output(line)))
     return "\n".join(masked_lines)
+
+
+def _grep_files_python(
+    file_entries: list[tuple[Path, Path, bool]],
+    base_dir: Path,
+    regex: re.Pattern[str],
+    masker: Masker,
+) -> list[str]:
+    matches: list[str] = []
+    for file_candidate, file_resolved, is_explicit_target in file_entries:
+        if not is_explicit_target and file_candidate.is_symlink():
+            continue
+        data, err = _read_regular_file_bytes(file_resolved)
+        if data is None or err is not None:
+            continue
+        text = masker.mask_text(
+            data.decode("utf-8", errors="replace"),
+            source_path=file_candidate,
+        )
+        rel = (
+            file_candidate.name
+            if is_explicit_target
+            else file_resolved.relative_to(base_dir).as_posix()
+        )
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if regex.search(line):
+                matches.append(f"{rel}:{lineno}:{line}")
+    return matches
+
+
+def _collect_dir_files(base_dir: Path, *, env_only: bool) -> list[tuple[Path, Path, bool]]:
+    entries: list[tuple[Path, Path, bool]] = []
+    for dirpath, dirnames, filenames in os.walk(base_dir, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _TREE_SKIP_DIRS)
+        for name in sorted(filenames):
+            entry = Path(dirpath) / name
+            if env_only and not (is_env_file(entry) or is_env_template(entry)):
+                continue
+            entries.append((entry, entry, False))
+    return entries
 
 
 def _handle_fs_grep(ctx: _ExecCtx) -> MacroResult:
@@ -942,46 +966,81 @@ def _handle_fs_grep(ctx: _ExecCtx) -> MacroResult:
     target = raw_path if raw_path is not None else "."
     candidate, resolved, tier = _check_fs_path(ctx, target)
     _refuse_secret_aliases((pattern,), ctx.vault, sink="fs:grep", preview=f"{ctx.spec.op} <pattern>")
-    if shutil.which("rg") is not None:
-        is_single_file = resolved.is_file()
+
+    is_single_file = resolved.is_file()
+    is_env_target = is_single_file and (is_env_file(candidate) or is_env_file(resolved))
+
+    if shutil.which("rg") is not None and not is_env_target:
         cwd = resolved if resolved.is_dir() else resolved.parent
+        rg_argv = [
+            "rg",
+            "-n",
+            "--null",
+            "--with-filename",
+            "--no-heading",
+            "--color=never",
+        ]
+        if resolved.is_dir():
+            # Exclude all .env/.env.* from raw rg so secrets never leak via regex oracles
+            # or multiline matches; search them via mask-before-search Python below.
+            rg_argv.extend(["--iglob", "!.env", "--iglob", "!.env.*"])
+        rg_argv.extend(["--", pattern, str(resolved)])
+
         res = _run_argv(
-            [
-                "rg",
-                "-n",
-                "--with-filename",
-                "--no-heading",
-                "--color=never",
-                "--",
-                pattern,
-                str(resolved),
-            ],
+            rg_argv,
             cwd=cwd,
             timeout=ctx.timeout,
             tier=tier,
             compressor=ctx.spec.output_compressor,
         )
-        if res.exit_code == 1 and not res.stderr:
+        rg_no_match = res.exit_code == 1 and not res.stderr
+        if not res.ok and not rg_no_match:
             return MacroResult(
-                ok=True,
-                exit_code=0,
-                stdout="",
-                stderr="",
+                ok=False,
+                exit_code=res.exit_code,
+                stdout=_mask_grep_output(res.stdout, ctx.masker),
+                stderr=ctx.masker.mask_text(ctx.masker.scrub_output(res.stderr)),
                 redacted_argv=res.redacted_argv,
                 tier=res.tier,
                 compressor=res.compressor,
                 source_path=candidate,
             )
+
+        out_lines: list[str] = []
+        if res.stdout:
+            masked_rg = _mask_grep_output(res.stdout, ctx.masker)
+            if masked_rg:
+                out_lines.append(masked_rg)
+
+        if resolved.is_dir():
+            env_entries = _collect_dir_files(resolved, env_only=True)
+            if env_entries:
+                try:
+                    regex = re.compile(pattern)
+                except re.error as exc:
+                    return MacroResult(
+                        ok=False,
+                        exit_code=2,
+                        stdout="",
+                        stderr=f"invalid regex: {exc}",
+                        redacted_argv=(ctx.spec.op, pattern, target),
+                        tier=tier,
+                        compressor=ctx.spec.output_compressor,
+                        source_path=candidate,
+                    )
+                out_lines.extend(_grep_files_python(env_entries, resolved, regex, ctx.masker))
+
         return MacroResult(
-            ok=res.ok,
-            exit_code=res.exit_code,
-            stdout=_mask_grep_output(res.stdout, cwd, candidate, is_single_file, ctx.masker),
-            stderr=ctx.masker.mask_text(res.stderr),
+            ok=True,
+            exit_code=0,
+            stdout="\n".join(out_lines),
+            stderr=ctx.masker.mask_text(ctx.masker.scrub_output(res.stderr)),
             redacted_argv=res.redacted_argv,
             tier=res.tier,
             compressor=res.compressor,
             source_path=candidate,
         )
+
     try:
         regex = re.compile(pattern)
     except re.error as exc:
@@ -995,34 +1054,13 @@ def _handle_fs_grep(ctx: _ExecCtx) -> MacroResult:
             compressor=ctx.spec.output_compressor,
             source_path=candidate,
         )
-    matches: list[str] = []
-    file_entries: list[tuple[Path, Path, bool]] = []
-    if resolved.is_file():
-        file_entries.append((candidate, resolved, True))
+    if is_single_file:
+        file_entries = [(candidate, resolved, True)]
     elif resolved.is_dir():
-        for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
-            dirnames[:] = sorted(d for d in dirnames if d not in _TREE_SKIP_DIRS)
-            for name in sorted(filenames):
-                entry = Path(dirpath) / name
-                file_entries.append((entry, entry, False))
-    for file_candidate, file_resolved, is_explicit_target in file_entries:
-        if not is_explicit_target and file_candidate.is_symlink():
-            continue
-        data, err = _read_regular_file_bytes(file_resolved)
-        if data is None or err is not None:
-            continue
-        text = ctx.masker.mask_text(
-            data.decode("utf-8", errors="replace"),
-            source_path=file_candidate,
-        )
-        rel = (
-            file_candidate.name
-            if is_explicit_target
-            else file_resolved.relative_to(resolved).as_posix()
-        )
-        for lineno, line in enumerate(text.splitlines(), 1):
-            if regex.search(line):
-                matches.append(f"{rel}:{lineno}:{line}")
+        file_entries = _collect_dir_files(resolved, env_only=False)
+    else:
+        file_entries = []
+    matches = _grep_files_python(file_entries, resolved, regex, ctx.masker)
     return MacroResult(
         ok=True,
         exit_code=0,
@@ -1038,7 +1076,19 @@ def _handle_fs_grep(ctx: _ExecCtx) -> MacroResult:
 def _handle_fs_mkdir(ctx: _ExecCtx) -> MacroResult:
     (raw_path,) = ctx.parsed_args
     candidate, resolved, tier = _check_fs_path(ctx, raw_path)
-    resolved.mkdir(parents=True, exist_ok=True)
+    try:
+        resolved.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return MacroResult(
+            ok=False,
+            exit_code=1,
+            stdout="",
+            stderr=str(exc.strerror or exc),
+            redacted_argv=(ctx.spec.op, raw_path),
+            tier=tier,
+            compressor=ctx.spec.output_compressor,
+            source_path=candidate,
+        )
     return MacroResult(
         ok=True,
         exit_code=0,
@@ -1053,11 +1103,12 @@ def _handle_fs_mkdir(ctx: _ExecCtx) -> MacroResult:
 
 def _handle_fs_mv(ctx: _ExecCtx) -> MacroResult:
     src_raw, dst_raw = ctx.parsed_args
-    _, src_resolved, src_tier = _check_fs_path(ctx, src_raw)
+    src_candidate, src_resolved, src_tier = _check_fs_path(ctx, src_raw)
     _, dst_resolved, dst_tier = _check_fs_path(ctx, dst_raw)
     tier = RiskTier.T2 if RiskTier.T2 in (src_tier, dst_tier) else ctx.spec.risk_tier
+    move_src = src_candidate if src_candidate.is_symlink() else src_resolved
     try:
-        shutil.move(str(src_resolved), str(dst_resolved))
+        shutil.move(str(move_src), str(dst_resolved))
     except OSError as exc:
         return MacroResult(
             ok=False,
@@ -1400,8 +1451,14 @@ def _handle_dev_test(ctx: _ExecCtx) -> MacroResult:
         argv = [sys.executable, "-m", "pytest"]
     if target is not None:
         safe_target = _reject_leading_dash(target, "target")
-        if "/" in safe_target or safe_target.startswith("."):
-            _, _, inside = _resolve_for_macro(safe_target, ctx.config.trusted_roots)
+        file_part = safe_target.split("::", 1)[0]
+        if file_part and (
+            "/" in file_part
+            or file_part.startswith(".")
+            or (cwd / file_part).is_symlink()
+            or (cwd / file_part).exists()
+        ):
+            _, _, inside = _resolve_for_macro(file_part, ctx.config.trusted_roots)
             if not inside:
                 tier = _require_t2(
                     ctx.spec,
@@ -1681,9 +1738,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 raise urllib.error.URLError(
                     f"refused cross-host redirect to {target_host!r} without T2"
                 )
-            if target_host not in _LOCAL_HOSTS and (
-                not self._allowed_http_hosts or target_host not in self._allowed_http_hosts
-            ):
+            if not self._allowed_http_hosts or target_host not in self._allowed_http_hosts:
                 raise urllib.error.URLError(
                     f"refused redirect to unlisted host {target_host!r}"
                 )
@@ -1843,6 +1898,7 @@ def _handle_raw_run(ctx: _ExecCtx) -> MacroResult:
         timeout=ctx.timeout,
         tier=tier,
         compressor=ctx.spec.output_compressor,
+        masker=ctx.masker,
     )
 
 

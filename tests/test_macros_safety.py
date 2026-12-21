@@ -20,8 +20,9 @@ from tokdsl.macros import (
 from tokdsl.masker import Masker
 from tokdsl.vault import Vault
 
-MACROS_PATH = Path("spec/macros.toml")
-TOKENS_PATH = Path("spec/tokens.json")
+SPEC_DIR = Path(__file__).resolve().parents[1] / "spec"
+MACROS_PATH = SPEC_DIR / "macros.toml"
+TOKENS_PATH = SPEC_DIR / "tokens.json"
 
 
 def _ctx(tmp_path: Path, *, config_toml: str | None = None):
@@ -421,13 +422,13 @@ def test_fs_tree_grep_mkdir_mv_cp_stat_del(tmp_path: Path):
 
 def test_static_t2_allowlist_and_app_allowlist(tmp_path: Path):
     toml = (
-        'static_t2_allowlist = ["run echo"]\n'
+        'static_t2_allowlist = ["run echo ok", "mv out/build"]\n'
         'allowed_apps = ["Visual Studio Code"]\n'
         'safe_raw_cmds = ["pwd"]\n'
     )
     root, cfg, vault, masker, macros = _ctx(tmp_path, config_toml=toml)
 
-    # Exact token-prefix match allows `run echo ok`.
+    # Exact full-token match allows `run echo ok`.
     res = execute_macro(
         macros["run"],
         ("echo", "ok"),
@@ -439,12 +440,12 @@ def test_static_t2_allowlist_and_app_allowlist(tmp_path: Path):
     )
     assert res.ok and res.stdout.strip() == "ok"
 
-    # Must NOT match `echo2` or `date`.
-    for bad_cmd in ("echo2", "date"):
+    # Must NOT match different args, extra args, or prefix-only allowlist entries.
+    for bad_args in (("echo", "evil"), ("echo", "ok", "extra"), ("echo2",), ("date",)):
         with pytest.raises(PolicyDeniedError) as exc:
             execute_macro(
                 macros["run"],
-                (bad_cmd,),
+                bad_args,
                 None,
                 config=cfg,
                 vault=vault,
@@ -452,6 +453,19 @@ def test_static_t2_allowlist_and_app_allowlist(tmp_path: Path):
                 allow_t2=False,
             )
         assert exc.value.tier == RiskTier.T2
+
+    # Prefix-only entry `mv out/build` must refuse `mv out/build /etc/evil`.
+    with pytest.raises(PolicyDeniedError) as mv_exc:
+        execute_macro(
+            macros["mv"],
+            ("out/build", "/etc/evil"),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+    assert mv_exc.value.tier == RiskTier.T2
 
     # Unlisted app escalates to T2 when allowed_apps is configured.
     with pytest.raises(PolicyDeniedError) as app_exc:
@@ -685,19 +699,22 @@ def test_http_redirect_block_and_echo_scrub_and_os_ps_and_rg(tmp_path: Path):
         )
     assert no_match.ok and no_match.exit_code == 0 and no_match.stdout == ""
 
+    # Directory grep excludes .env* from raw rg and searches them via mask-before-search Python.
     with (
         patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
         patch(
             "tokdsl.macros.subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                ["rg"], 0, f"{env_file}:1:MY_SECRET={env_secret}\n", ""
-            ),
-        ),
+            return_value=subprocess.CompletedProcess(["rg"], 1, "", ""),
+        ) as mock_rg,
     ):
         rg_env = execute_macro(
             macros["g"], ("MY_SECRET", str(root)), None, config=cfg, vault=vault, masker=masker, allow_t2=False
         )
+    called_argv = mock_rg.call_args.args[0]
+    assert "--null" in called_argv
+    assert "--iglob" in called_argv and "!.env" in called_argv and "!.env.*" in called_argv
     assert rg_env.ok and env_secret not in rg_env.stdout
+    assert ".env:1:MY_SECRET=" in rg_env.stdout
 
 
 def test_fix_round1_regressions(tmp_path: Path):
@@ -707,18 +724,13 @@ def test_fix_round1_regressions(tmp_path: Path):
     toml = 'allowed_http_hosts = ["api.example.com"]\n'
     root, cfg, vault, masker, macros = _ctx(tmp_path, config_toml=toml)
 
-    # 1a. Single-file rg grep on .env with non-prefixed secret.
+    # 1a. Single-file .env grep routes through mask-before-search (never invokes raw rg).
     env_file = root / ".env"
     env_secret = "notprefixedbutlongsecret"
     env_file.write_text(f"MY_SECRET={env_secret}\n", encoding="utf-8")
     with (
         patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
-        patch(
-            "tokdsl.macros.subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                ["rg"], 0, f"{env_file}:1:MY_SECRET={env_secret}\n", ""
-            ),
-        ),
+        patch("tokdsl.macros.subprocess.run") as mock_run,
     ):
         rg_single = execute_macro(
             macros["g"],
@@ -729,12 +741,12 @@ def test_fix_round1_regressions(tmp_path: Path):
             masker=masker,
             allow_t2=False,
         )
+    mock_run.assert_not_called()
     assert rg_single.ok
     assert env_secret not in rg_single.stdout
-    assert "MY_SECRET=" in rg_single.stdout
-    assert rg_single.stdout.startswith(f"{env_file}:1:MY_SECRET=")
+    assert rg_single.stdout.startswith(".env:1:MY_SECRET=")
 
-    # 1b & 1c. Symlink .env -> settings.txt grep via both rg and Python fallback.
+    # 1b & 1c. Symlink .env -> settings.txt grep via both rg-present and Python fallback.
     symlink_dir = root / "sym"
     symlink_dir.mkdir()
     real_settings = symlink_dir / "settings.txt"
@@ -745,12 +757,7 @@ def test_fix_round1_regressions(tmp_path: Path):
 
     with (
         patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
-        patch(
-            "tokdsl.macros.subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                ["rg"], 0, f"{real_settings}:1:APP_SECRET={sym_secret}\n", ""
-            ),
-        ),
+        patch("tokdsl.macros.subprocess.run") as mock_run_sym,
     ):
         rg_sym = execute_macro(
             macros["g"],
@@ -761,9 +768,10 @@ def test_fix_round1_regressions(tmp_path: Path):
             masker=masker,
             allow_t2=False,
         )
+    mock_run_sym.assert_not_called()
     assert rg_sym.ok
     assert sym_secret not in rg_sym.stdout
-    assert "APP_SECRET=" in rg_sym.stdout
+    assert rg_sym.stdout.startswith(".env:1:APP_SECRET=")
 
     with patch("tokdsl.macros.shutil.which", return_value=None):
         py_sym = execute_macro(
@@ -865,5 +873,192 @@ def test_fix_round1_regressions(tmp_path: Path):
     assert all("hunter2" not in part for part in cred_ok.redacted_argv)
     assert all("admin" not in part for part in cred_ok.redacted_argv)
     assert mock_opener.call_args.kwargs.get("block_redirects") is True
+
+
+def test_fix_round2_regressions(tmp_path: Path):
+    import base64
+    import urllib.error
+    from tokdsl.macros import _SafeRedirectHandler
+
+    toml = 'allowed_http_hosts = ["api.example.com"]\n'
+    root, cfg, vault, masker, macros = _ctx(tmp_path, config_toml=toml)
+
+    # 1. .env regex oracle probe & multiline secret blocked via mask-before-search.
+    env_file = root / ".env"
+    env_secret = "notprefixedbutlongsecret"
+    multi_secret = "lineone-secret\nlinetwo-secret"
+    env_file.write_text(
+        f'MY_SECRET={env_secret}\nMULTI_SECRET="{multi_secret}"\n', encoding="utf-8"
+    )
+    expected_alias = vault.mask_value(
+        env_secret, "secret", origin_path=str(env_file.resolve()), origin_key="MY_SECRET"
+    )
+    with (
+        patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
+        patch("tokdsl.macros.subprocess.run") as mock_run,
+    ):
+        oracle = execute_macro(
+            macros["g"],
+            ("^MY_SECRET=n", str(env_file)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+        multi = execute_macro(
+            macros["g"],
+            ("linetwo-secret", str(env_file)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+        alias_hit = execute_macro(
+            macros["g"],
+            (r"^MY_SECRET=\$[a-z]+$", str(env_file)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+    mock_run.assert_not_called()
+    assert oracle.ok and oracle.stdout == ""
+    assert multi.ok and multi.stdout == ""
+    assert alias_hit.ok and f".env:1:MY_SECRET={expected_alias}" == alias_hit.stdout
+    with pytest.raises(PolicyDeniedError) as grep_alias_exc:
+        execute_macro(
+            macros["g"],
+            (rf"\{expected_alias}", str(env_file)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+    assert grep_alias_exc.value.tier == RiskTier.T2
+
+    # 1b. rg --null colon-path parsing.
+    with (
+        patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
+        patch(
+            "tokdsl.macros.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["rg"], 0, "dir/a:b.txt\x0012:hello:world\n", ""
+            ),
+        ) as mock_rg,
+    ):
+        colon = execute_macro(
+            macros["g"],
+            ("hello", str(root)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+    called_argv = mock_rg.call_args.args[0]
+    assert "--null" in called_argv
+    assert "--iglob" in called_argv and "!.env" in called_argv and "!.env.*" in called_argv
+    assert colon.ok and colon.stdout.splitlines()[0] == "dir/a:b.txt:12:hello:world"
+
+    # 2. os.clip_get scrubs unprefixed vault secret and its Base64-encoded variant.
+    plain_secret = "unprefixed-vault-secret-999"
+    b64_secret = base64.b64encode(plain_secret.encode("utf-8")).decode("ascii")
+    s_alias = vault.mask_value(
+        plain_secret, "secret", origin_path=str(env_file.resolve()), origin_key="PLAIN"
+    )
+    with patch(
+        "tokdsl.macros.subprocess.run",
+        return_value=subprocess.CompletedProcess(
+            ["pbpaste"], 0, f"raw={plain_secret} b64={b64_secret}\n", ""
+        ),
+    ):
+        cb_res = execute_macro(
+            macros["cb"], (), None, config=cfg, vault=vault, masker=masker, allow_t2=True
+        )
+    assert cb_res.ok
+    assert plain_secret not in cb_res.stdout
+    assert b64_secret not in cb_res.stdout
+    assert cb_res.stdout.strip() == f"raw={s_alias} b64={s_alias}"
+
+    # 3. External -> localhost SSRF redirect blocked on allow_t2=True when unlisted.
+    ext_handler = _SafeRedirectHandler(
+        block_all=False,
+        origin_host="api.example.com",
+        allow_t2=True,
+        allowed_http_hosts=frozenset({"api.example.com"}),
+    )
+    with pytest.raises(urllib.error.URLError):
+        ext_handler.redirect_request(
+            None, None, 302, "Found", {}, "http://127.0.0.1:8000/internal"
+        )
+
+    # 4. dev.test symlink containment for bare filename and pytest :: node ID.
+    outside_test = tmp_path / "evil.py"
+    outside_test.write_text("def test_fn(): pass\n", encoding="utf-8")
+    bare_link = root / "test_escape.py"
+    bare_link.symlink_to(outside_test)
+    tests_dir = root / "tests"
+    tests_dir.mkdir()
+    nested_link = tests_dir / "esc.py"
+    nested_link.symlink_to(outside_test)
+
+    for target in ("test_escape.py", "tests/esc.py::test_fn"):
+        with pytest.raises(PolicyDeniedError) as dt_exc:
+            execute_macro(
+                macros["t"],
+                (target,),
+                None,
+                config=cfg,
+                vault=vault,
+                masker=masker,
+                allow_t2=False,
+            )
+        assert dt_exc.value.tier == RiskTier.T2
+
+    # 5. fs.mkdir over existing file returns ok=False (no crash).
+    blocker = root / "not_a_dir"
+    blocker.write_text("file", encoding="utf-8")
+    mk_err = execute_macro(
+        macros["mkdir"],
+        ("not_a_dir",),
+        None,
+        config=cfg,
+        vault=vault,
+        masker=masker,
+        allow_t2=False,
+    )
+    assert mk_err.ok is False and mk_err.exit_code == 1
+
+    # 6. fs.mv on symlink moves the symlink itself, leaving outside target intact.
+    outside_keep = tmp_path / "outside_mv_target.txt"
+    outside_keep.write_text("intact", encoding="utf-8")
+    mv_link = root / "sym_src"
+    mv_link.symlink_to(outside_keep)
+    mv_dst = root / "sym_dst"
+    mv_res = execute_macro(
+        macros["mv"],
+        (str(mv_link), str(mv_dst)),
+        None,
+        config=cfg,
+        vault=vault,
+        masker=masker,
+        allow_t2=True,
+    )
+    assert mv_res.ok
+    assert not mv_link.is_symlink()
+    assert mv_dst.is_symlink()
+    assert outside_keep.exists() and outside_keep.read_text(encoding="utf-8") == "intact"
+
+    # 7. git.stash drop escalates to T2.
+    with pytest.raises(PolicyDeniedError) as st_exc:
+        execute_macro(
+            macros["st"], ("drop",), None, config=cfg, vault=vault, masker=masker, allow_t2=False
+        )
+    assert st_exc.value.tier == RiskTier.T2
+
 
 
