@@ -45,6 +45,120 @@ def _ensure_private_file(path: Path, label: str) -> None:
         os.close(fd)
 
 
+def _latest_mtime(db_path: Path) -> float:
+    latest = db_path.lstat().st_mtime
+    wal_path = Path(f"{db_path}-wal")
+    try:
+        if not wal_path.is_symlink():
+            latest = max(latest, wal_path.lstat().st_mtime)
+    except FileNotFoundError:
+        pass
+    return latest
+
+
+def _unlink_session_files(db_path: Path, lock_path: Path | None) -> bool:
+    removed_db = False
+    try:
+        db_path.unlink()
+        removed_db = True
+    except FileNotFoundError:
+        pass
+    for suffix in ("-wal", "-shm"):
+        try:
+            Path(f"{db_path}{suffix}").unlink()
+        except FileNotFoundError:
+            pass
+    if lock_path is not None:
+        try:
+            lock_path.unlink()
+        except FileNotFoundError:
+            pass
+    return removed_db
+
+
+def prune_expired_sessions(
+    session_dir: Path,
+    ttl_seconds: int = 86400,
+    *,
+    exclude_db: Path | None = None,
+) -> int:
+    """Prune expired session SQLite files (and sidecars) without creating a session."""
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds <= 0:
+        raise ValueError("ttl_seconds must be a positive integer")
+    raw_dir = Path(session_dir).expanduser()
+    if raw_dir.is_symlink():
+        raise ValueError(f"session_dir must not be a symlink: {raw_dir}")
+    if not raw_dir.exists():
+        return 0
+    resolved_dir = raw_dir.resolve()
+    cutoff = time.time() - ttl_seconds
+    self_st: os.stat_result | None = None
+    if exclude_db is not None:
+        try:
+            self_st = exclude_db.lstat()
+        except FileNotFoundError:
+            self_st = None
+    removed = 0
+    for entry in list(resolved_dir.glob("*.sqlite")):
+        if exclude_db is not None and entry.name == exclude_db.name:
+            continue
+        try:
+            entry_st = entry.lstat()
+            if self_st is not None and os.path.samestat(entry_st, self_st):
+                continue
+            if _latest_mtime(entry) >= cutoff:
+                continue
+        except FileNotFoundError:
+            continue
+
+        stem = entry.name.removesuffix(".sqlite")
+        lock_path = resolved_dir / f"{stem}.lock"
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            if _unlink_session_files(entry, None):
+                removed += 1
+            continue
+        except OSError:
+            # Includes ELOOP for symlinked lock files; never prune unlocked.
+            continue
+
+        acquired = False
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except BlockingIOError:
+                continue
+            try:
+                lock_st = os.lstat(lock_path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(lock_st.st_mode):
+                continue
+            fst = os.fstat(fd)
+            if (fst.st_dev, fst.st_ino) != (lock_st.st_dev, lock_st.st_ino):
+                continue
+            try:
+                entry_st = entry.lstat()
+                if self_st is not None and os.path.samestat(entry_st, self_st):
+                    continue
+                if _latest_mtime(entry) >= cutoff:
+                    continue
+            except FileNotFoundError:
+                continue
+            if _unlink_session_files(entry, lock_path):
+                removed += 1
+        finally:
+            try:
+                if acquired:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+    return removed
+
+
 class SessionStore:
     """Persistent per-session store for alias bindings and omitted-line slices."""
 
@@ -234,99 +348,9 @@ class SessionStore:
         lines = row[0].splitlines()
         return "\n".join(lines[start - 1 : end])
 
-    @staticmethod
-    def _latest_mtime(db_path: Path) -> float:
-        latest = db_path.lstat().st_mtime
-        wal_path = Path(f"{db_path}-wal")
-        try:
-            if not wal_path.is_symlink():
-                latest = max(latest, wal_path.lstat().st_mtime)
-        except FileNotFoundError:
-            pass
-        return latest
-
     def prune_expired(self) -> int:
-        cutoff = time.time() - self.ttl_seconds
-        try:
-            self_st: os.stat_result | None = self.db_path.lstat()
-        except FileNotFoundError:
-            self_st = None
-        removed = 0
-        for entry in list(self.session_dir.glob("*.sqlite")):
-            if entry.name == self.db_path.name:
-                continue
-            try:
-                entry_st = entry.lstat()
-                if self_st is not None and os.path.samestat(entry_st, self_st):
-                    continue
-                if self._latest_mtime(entry) >= cutoff:
-                    continue
-            except FileNotFoundError:
-                continue
-
-            stem = entry.name.removesuffix(".sqlite")
-            lock_path = self.session_dir / f"{stem}.lock"
-            try:
-                fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
-            except FileNotFoundError:
-                if self._unlink_session_files(entry, None):
-                    removed += 1
-                continue
-            except OSError:
-                # Includes ELOOP for symlinked lock files; never prune unlocked.
-                continue
-
-            acquired = False
-            try:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                except BlockingIOError:
-                    continue
-                try:
-                    lock_st = os.lstat(lock_path)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(lock_st.st_mode):
-                    continue
-                fst = os.fstat(fd)
-                if (fst.st_dev, fst.st_ino) != (lock_st.st_dev, lock_st.st_ino):
-                    continue
-                try:
-                    entry_st = entry.lstat()
-                    if self_st is not None and os.path.samestat(entry_st, self_st):
-                        continue
-                    if self._latest_mtime(entry) >= cutoff:
-                        continue
-                except FileNotFoundError:
-                    continue
-                if self._unlink_session_files(entry, lock_path):
-                    removed += 1
-            finally:
-                try:
-                    if acquired:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                os.close(fd)
-        return removed
-
-    @staticmethod
-    def _unlink_session_files(db_path: Path, lock_path: Path | None) -> bool:
-        removed_db = False
-        try:
-            db_path.unlink()
-            removed_db = True
-        except FileNotFoundError:
-            pass
-        for suffix in ("-wal", "-shm"):
-            try:
-                Path(f"{db_path}{suffix}").unlink()
-            except FileNotFoundError:
-                pass
-        if lock_path is not None:
-            try:
-                lock_path.unlink()
-            except FileNotFoundError:
-                pass
-        return removed_db
+        return prune_expired_sessions(
+            self.session_dir,
+            self.ttl_seconds,
+            exclude_db=self.db_path,
+        )

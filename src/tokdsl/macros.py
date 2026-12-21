@@ -51,10 +51,18 @@ class RiskTier(str, Enum):
 class PolicyDeniedError(PermissionError):
     """Raised when macro execution violates T2 gating, root containment, or sink policy."""
 
-    def __init__(self, tier: RiskTier, preview: str, reason: str) -> None:
+    def __init__(
+        self,
+        tier: RiskTier,
+        preview: str,
+        reason: str,
+        *,
+        code: str = "need_t2",
+    ) -> None:
         self.tier = tier
         self.preview = preview
         self.reason = reason
+        self.code = code
         message = f"{tier.value} denied: {reason}"
         if preview:
             message = f"{message} ({preview})"
@@ -391,6 +399,7 @@ def _refuse_secret_aliases(
             RiskTier.T2,
             preview=f"{preview} [aliases={joined}]",
             reason=f"secret unmasking refused for sink {sink!r}",
+            code="sink_denied",
         )
 
 
@@ -415,6 +424,7 @@ def _unmask_text_for_sink(
                 RiskTier.T2,
                 preview=f"{preview} [alias={alias}]",
                 reason=f"cross-sink unmask denied for {alias} at {sink!r}{meta}",
+                code="sink_denied",
             ) from exc
         mapping[alias] = secret_value
         resolved_pairs.append((alias, secret_value))
@@ -1725,6 +1735,7 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
                 RiskTier.T2,
                 preview=safe_preview,
                 reason=f"unmasking refused: host {host!r} not in allowed_http_hosts",
+                code="sink_denied",
             )
         sink = f"http:{host}"
         final_url, url_pairs = _unmask_text_for_sink(raw_url, ctx.vault, sink=sink, preview=safe_preview)

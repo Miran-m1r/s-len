@@ -20,18 +20,12 @@ from tokdsl.macros import (
 )
 from tokdsl.masker import Masker
 from tokdsl.parser import Directive, ParseError, expand_defs, parse_script
-from tokdsl.session import SessionStore
+from tokdsl.session import SessionStore, prune_expired_sessions
 from tokdsl.vault import UnknownAliasError, Vault, load_or_create_master_key
 
 _LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
 _DEFAULT_MACROS_PATH = Path(__file__).resolve().parents[2] / "spec" / "macros.toml"
 _DEFAULT_WRAP_TIMEOUT = 30
-_SINK_DENIAL_MARKERS: tuple[str, ...] = (
-    "unmask",
-    "cross-sink",
-    "secret unmasking refused",
-    "sink not authorized",
-)
 _CHECK_UNKNOWN_ALIAS_MACRO_IDS: frozenset[str] = frozenset(
     {
         "os.clip_set",
@@ -40,11 +34,6 @@ _CHECK_UNKNOWN_ALIAS_MACRO_IDS: frozenset[str] = frozenset(
         "net.http",
     }
 )
-
-
-def _is_sink_denial(reason: str) -> bool:
-    lowered = reason.lower()
-    return any(marker in lowered for marker in _SINK_DENIAL_MARKERS)
 
 
 def _combine_streams(stdout: str, stderr: str) -> str:
@@ -102,7 +91,11 @@ class Engine:
         master_key: bytes | None = None,
     ) -> None:
         self.config = config
-        _ensure_private_dir(config.config_dir, "Config", chmod_existing=True)
+        default_cfg_dir = (Path.home() / ".config" / "tokdsl").resolve(strict=False)
+        is_dedicated_cfg = (
+            config.config_dir.name == "tokdsl" or config.config_dir == default_cfg_dir
+        )
+        _ensure_private_dir(config.config_dir, "Config", chmod_existing=is_dedicated_cfg)
         _ensure_private_dir(config.state_dir, "State", chmod_existing=True)
 
         if master_key is not None:
@@ -117,11 +110,8 @@ class Engine:
         self.audit = AuditLogger(config.audit_path)
         self._encoder = tiktoken.get_encoding("o200k_base")
 
-        SessionStore(
-            config.session_dir,
-            "default",
-            ttl_seconds=config.session_ttl_seconds,
-        ).prune_expired()
+        if config.session_dir.exists() or config.session_dir.is_symlink():
+            prune_expired_sessions(config.session_dir, config.session_ttl_seconds)
 
     def _count_tokens(self, text: str) -> int:
         if not text:
@@ -371,7 +361,7 @@ class Engine:
                 allow_t2=allow_t2,
             )
         except PolicyDeniedError as exc:
-            kind = "sink_denied" if _is_sink_denial(exc.reason) else "need_t2"
+            kind = exc.code
             preview = self.masker.scrub_output(exc.preview or spec.op)
             out = f"err {kind} {preview}"
             self._audit_entry(
@@ -606,5 +596,5 @@ class Engine:
         return compressed
 
     def mask_stdin(self, text: str, *, source_path: Path | None = None) -> str:
-        """Mask secrets in raw stdin text using the configured vault and masker."""
-        return self.masker.mask_text(text, source_path=source_path)
+        """Mask secrets in raw stdin text and scrub vaulted/encoded leaks."""
+        return self.masker.scrub_output(self.masker.mask_text(text, source_path=source_path))

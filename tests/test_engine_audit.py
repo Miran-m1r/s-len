@@ -261,7 +261,7 @@ def test_engine_binary_read_help_mask_stdin_and_env_example(tmp_path: Path):
 def test_engine_tightens_existing_config_dir_and_rejects_symlink(tmp_path: Path):
     root = tmp_path / "repo"
     root.mkdir()
-    existing_cfg_dir = tmp_path / "existing_cfg"
+    existing_cfg_dir = tmp_path / "tokdsl"
     existing_cfg_dir.mkdir()
     os.chmod(existing_cfg_dir, 0o755)
     cfg_file = existing_cfg_dir / "config.toml"
@@ -275,11 +275,145 @@ def test_engine_tightens_existing_config_dir_and_rejects_symlink(tmp_path: Path)
     assert stat.S_IMODE(existing_cfg_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(existing_state_dir.stat().st_mode) == 0o700
 
+    # Shared parent directory passed via --config <shared>/tokdsl.toml must stay 0o755.
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    os.chmod(shared_dir, 0o755)
+    shared_cfg_file = shared_dir / "tokdsl.toml"
+    shared_cfg_file.write_text("", encoding="utf-8")
+    shared_cfg = load_config(
+        config_path=shared_cfg_file,
+        state_dir=tmp_path / "shared_state",
+        cli_roots=[root],
+    )
+    Engine(shared_cfg, use_keychain=False, master_key=b"\x12" * 32)
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+
     link_cfg = tmp_path / "link_cfg"
     link_cfg.symlink_to(existing_cfg_dir)
     bad_cfg = dataclasses.replace(cfg, config_dir=link_cfg, key_file=link_cfg / "master.key")
     with pytest.raises(PermissionError):
         Engine(bad_cfg, use_keychain=False, master_key=b"\x12" * 32)
+
+
+def test_engine_policy_code_distinguishes_unmask_command_name_from_sink_denied(tmp_path: Path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    cfg_file = tmp_path / "allowed_apps.toml"
+    cfg_file.write_text('allowed_apps = ["Safari"]\n', encoding="utf-8")
+    cfg = load_config(config_path=cfg_file, state_dir=tmp_path / "state", cli_roots=[root])
+    eng = Engine(cfg, use_keychain=False, master_key=b"\x15" * 32)
+
+    assert eng.execute("run unmask", allow_t2=False, session_id="s_code").startswith("err need_t2 ")
+    if sys.platform == "darwin":
+        assert eng.execute("app unmask", allow_t2=False, session_id="s_code").startswith(
+            "err need_t2 "
+        )
+
+    env_file = root / ".env"
+    env_file.write_text("TOKEN=sk-proj-RealSinkCodeSecret888\n", encoding="utf-8")
+    env_out = eng.execute(f"r {env_file}", session_id="s_code")
+    alias = eng.vault.find_aliases_in_text(env_out)[0]
+    assert eng.execute(f"clips {alias}", allow_t2=False, session_id="s_code").startswith(
+        "err sink_denied "
+    )
+
+
+def test_engine_mask_stdin_scrubs_vaulted_and_base64_variants(tmp_path: Path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    secret = "custom-stdin+vault/secret=7777"
+    env_file = root / ".env"
+    env_file.write_text(f"API_SECRET={secret}\n", encoding="utf-8")
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[root])
+    eng = Engine(cfg, use_keychain=False, master_key=b"\x16" * 32)
+    env_out = eng.execute(f"r {env_file}", session_id="s_stdin")
+    alias = eng.vault.find_aliases_in_text(env_out)[0]
+    b64 = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+
+    masked = eng.mask_stdin(f"raw={secret} b64={b64} PORT=3000\n")
+    assert secret not in masked
+    assert b64 not in masked
+    assert masked == f"raw={alias} b64={alias} PORT=3000\n"
+
+
+def test_engine_init_does_not_create_default_session_and_prunes_expired_default(tmp_path: Path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    state_dir = tmp_path / "state"
+    cfg = load_config(state_dir=state_dir, cli_roots=[root])
+    Engine(cfg, use_keychain=False, master_key=b"\x17" * 32)
+    default_db = cfg.session_dir / "default.sqlite"
+    default_lock = cfg.session_dir / "default.lock"
+    assert not default_db.exists()
+    assert not default_lock.exists()
+
+    expired_default = SessionStore(cfg.session_dir, "default", ttl_seconds=60)
+    old_ts = time.time() - 90000
+    os.utime(expired_default.db_path, (old_ts, old_ts))
+    wal_path = Path(f"{expired_default.db_path}-wal")
+    if wal_path.exists():
+        os.utime(wal_path, (old_ts, old_ts))
+
+    Engine(cfg, use_keychain=False, master_key=b"\x17" * 32)
+    assert not expired_default.db_path.exists()
+    assert not expired_default.lock_path.exists()
+
+
+def test_audit_logger_tightens_mode_and_blocks_swapped_symlink(tmp_path: Path):
+    audit_path = tmp_path / "audit_sub" / "audit.jsonl"
+    audit_path.parent.mkdir(mode=0o700)
+    audit_path.write_text("", encoding="utf-8")
+    os.chmod(audit_path, 0o644)
+    logger = AuditLogger(audit_path)
+    logger.log(
+        session_id="sa",
+        tool="x",
+        op="r",
+        redacted_argv=("r", "a.txt"),
+        tier="T0",
+        exit_code=0,
+        raw_tokens=1,
+        compressed_tokens=1,
+    )
+    assert stat.S_IMODE(audit_path.stat().st_mode) == 0o600
+
+    target = tmp_path / "elsewhere.jsonl"
+    target.write_text("", encoding="utf-8")
+    audit_path.unlink()
+    audit_path.symlink_to(target)
+    with pytest.raises(PermissionError):
+        logger.log(
+            session_id="sa",
+            tool="x",
+            op="r",
+            redacted_argv=("r", "a.txt"),
+            tier="T0",
+            exit_code=0,
+            raw_tokens=1,
+            compressed_tokens=1,
+        )
+
+
+def test_engine_meta_bad_arities_and_wrap_edge_cases(tmp_path: Path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[root])
+    eng = Engine(cfg, use_keychain=False, master_key=b"\x18" * 32)
+
+    assert eng.execute("def onlyone", session_id="sm").startswith("err bad_line:1 ")
+    assert eng.execute('def "" val', session_id="sm").startswith("err bad_line:1 ")
+    assert eng.execute("rst extra", session_id="sm").startswith("err bad_line:1 ")
+    assert eng.execute("sl", session_id="sm").startswith("err bad_line:1 ")
+    assert eng.execute("sl a 2 1", session_id="sm").startswith("err bad_line:1 ")
+    assert eng.execute("h fs extra", session_id="sm").startswith("err bad_line:1 ")
+
+    with pytest.raises(ValueError, match="non-empty"):
+        eng.wrap_command([], session_id="sm")
+    missing_out = eng.wrap_command(["__tokdsl_nonexistent_cmd__"], session_id="sm")
+    assert "command not found" in missing_out
+    last_row = json.loads(cfg.audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert last_row["exit_code"] == 127
 
 
 def test_engine_slice_scrubs_multiline_pem_before_range_slicing(tmp_path: Path):
