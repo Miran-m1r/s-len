@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import math
 import re
+import string
 import urllib.parse
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 
 from tokdsl.config import Config
@@ -28,16 +30,13 @@ _SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PEM_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*?PRIVATE KEY(?: BLOCK)?-----"
-    r".*?"
-    r"-----END [A-Z0-9 ]*?PRIVATE KEY(?: BLOCK)?-----",
-    re.DOTALL,
-)
-_URL_CREDS_RE = re.compile(
-    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*://)"
-    r"([^\s:/?#\"'<>()\[\]]*:[^\s/?#\"'<>()\[\]]+)@"
-)
+_PEM_BEGIN = "-----BEGIN "
+_PEM_END = "-----END "
+_PEM_DASH = "-----"
+_PEM_LABEL_CHARS = frozenset(string.ascii_uppercase + string.digits + " ")
+_SCHEME_START_CHARS = frozenset(string.ascii_letters)
+_SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+.-")
+_URL_STOP_RE = re.compile(r"[\s/?#\"'<>()\[\]]")
 _BEARER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(Bearer[ \t]+)([A-Za-z0-9._~+/=-]{7,}[A-Za-z0-9_~+/=-])"
     r"(?![A-Za-z0-9_~+/=-]|\.+[A-Za-z0-9_~+/=-])"
@@ -52,8 +51,6 @@ _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 _ALL_CREDENTIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    _PEM_RE,
-    _URL_CREDS_RE,
     _BEARER_RE,
     *_TOKEN_PATTERNS,
 )
@@ -143,6 +140,107 @@ def _is_alias_boundary(text: str, start: int, end: int, prefix: str) -> bool:
     return True
 
 
+def _is_pem_private_key_label(label: str) -> bool:
+    if label.endswith("PRIVATE KEY"):
+        prefix = label[: -len("PRIVATE KEY")]
+    elif label.endswith("PRIVATE KEY BLOCK"):
+        prefix = label[: -len("PRIVATE KEY BLOCK")]
+    else:
+        return False
+    return all(ch in _PEM_LABEL_CHARS for ch in prefix)
+
+
+def _iter_pem_blocks(text: str) -> Iterator[tuple[int, int]]:
+    """Yield (start, end) spans for matching PEM PRIVATE KEY blocks in linear time."""
+    if _PEM_BEGIN not in text or _PEM_END not in text:
+        return
+
+    end_by_label: dict[str, list[int]] = {}
+    pos = 0
+    while True:
+        end_idx = text.find(_PEM_END, pos)
+        if end_idx == -1:
+            break
+        label_start = end_idx + len(_PEM_END)
+        header_end = text.find(_PEM_DASH, label_start)
+        if header_end == -1:
+            break
+        label = text[label_start:header_end]
+        if _is_pem_private_key_label(label):
+            end_by_label.setdefault(label, []).append(end_idx)
+        pos = header_end
+
+    if not end_by_label:
+        return
+
+    end_cursors: dict[str, int] = {}
+    pos = 0
+    while True:
+        begin_idx = text.find(_PEM_BEGIN, pos)
+        if begin_idx == -1:
+            break
+        label_start = begin_idx + len(_PEM_BEGIN)
+        header_end = text.find(_PEM_DASH, label_start)
+        if header_end == -1:
+            break
+        label = text[label_start:header_end]
+        end_positions = end_by_label.get(label)
+        if end_positions is not None:
+            body_start = header_end + len(_PEM_DASH)
+            cursor = end_cursors.get(label, 0)
+            while cursor < len(end_positions) and end_positions[cursor] < body_start:
+                cursor += 1
+            end_cursors[label] = cursor
+            if cursor < len(end_positions):
+                end_idx = end_positions[cursor]
+                match_end = end_idx + len(_PEM_END) + len(label) + len(_PEM_DASH)
+                yield begin_idx, match_end
+                pos = match_end
+                continue
+        pos = header_end
+
+
+def _iter_url_creds(text: str) -> Iterator[tuple[int, int, str, str]]:
+    """Yield (start, end, scheme_sep, user_pwd) for URLs with user:pass@ credentials."""
+    n = len(text)
+    pos = 0
+    while pos < n:
+        sep_idx = text.find("://", pos)
+        if sep_idx == -1:
+            break
+        after_sep = sep_idx + 3
+        stop_match = _URL_STOP_RE.search(text, after_sep)
+        end_idx = stop_match.start() if stop_match is not None else n
+
+        # Scan backward over scheme characters, then start at the first ASCII letter.
+        # Non-scheme characters (including '/', '@', ':') stop the scan, so scans are disjoint.
+        scan = sep_idx
+        while scan > 0 and text[scan - 1] in _SCHEME_CHARS:
+            scan -= 1
+        scheme_start = scan
+        while scheme_start < sep_idx and text[scheme_start] not in _SCHEME_START_CHARS:
+            scheme_start += 1
+
+        if scheme_start < sep_idx:
+            first_colon = text.find(":", after_sep, end_idx)
+            if first_colon != -1:
+                last_at = text.rfind("@", first_colon + 2, end_idx)
+                if last_at != -1:
+                    yield (
+                        scheme_start,
+                        last_at + 1,
+                        text[scheme_start:after_sep],
+                        text[after_sep:last_at],
+                    )
+                    pos = last_at + 1
+                    continue
+
+        if end_idx > after_sep and text[end_idx - 1] == ":":
+            pos = end_idx - 1
+        else:
+            pos = max(end_idx, after_sep)
+
+
 def _encoded_variants(value: str) -> tuple[str, ...]:
     if len(value) < _MIN_ENCODED_SCRUB_LEN:
         return (value,)
@@ -202,19 +300,14 @@ class Masker:
         return self._is_known_alias(pwd, known_aliases)
 
     def _matches_known_credential(self, value: str) -> bool:
-        for pattern in _ALL_CREDENTIAL_PATTERNS:
-            if pattern is _PEM_RE and "-----END " not in value:
-                continue
-            if pattern is _URL_CREDS_RE:
-                if any(
-                    not self._is_masked_url_creds(match.group(2))
-                    for match in _URL_CREDS_RE.finditer(value)
-                ):
-                    return True
-                continue
-            if pattern.search(value):
-                return True
-        return False
+        if next(_iter_pem_blocks(value), None) is not None:
+            return True
+        if any(
+            not self._is_masked_url_creds(user_pwd)
+            for _, _, _, user_pwd in _iter_url_creds(value)
+        ):
+            return True
+        return any(pattern.search(value) for pattern in _ALL_CREDENTIAL_PATTERNS)
 
     def _should_mask_env_value(self, key: str, value: str) -> bool:
         if not value or self._vault.has_alias(value):
@@ -301,22 +394,53 @@ class Masker:
             return token
         return self._vault.mask_value(token, "secret", origin_path=origin_path)
 
-    def _mask_url_creds(
+    def _mask_pem_blocks(
         self,
-        match: re.Match[str],
+        text: str,
         *,
         origin_path: str | None,
         known_aliases: frozenset[str] | set[str] | None = None,
     ) -> str:
-        scheme, user_pwd = match.group(1), match.group(2)
-        if self._is_masked_url_creds(user_pwd, known_aliases):
-            return match.group(0)
-        masked = self._mask_secret_token(
-            user_pwd,
-            origin_path=origin_path,
-            known_aliases=known_aliases,
-        )
-        return f"{scheme}{masked}@"
+        parts: list[str] = []
+        cursor = 0
+        for start, end in _iter_pem_blocks(text):
+            masked = self._mask_secret_token(
+                text[start:end],
+                origin_path=origin_path,
+                known_aliases=known_aliases,
+            )
+            parts.append(text[cursor:start])
+            parts.append(masked)
+            cursor = end
+        if not parts:
+            return text
+        parts.append(text[cursor:])
+        return "".join(parts)
+
+    def _mask_url_creds(
+        self,
+        text: str,
+        *,
+        origin_path: str | None,
+        known_aliases: frozenset[str] | set[str] | None = None,
+    ) -> str:
+        parts: list[str] = []
+        cursor = 0
+        for start, end, scheme_sep, user_pwd in _iter_url_creds(text):
+            if self._is_masked_url_creds(user_pwd, known_aliases):
+                continue
+            masked = self._mask_secret_token(
+                user_pwd,
+                origin_path=origin_path,
+                known_aliases=known_aliases,
+            )
+            parts.append(text[cursor:start])
+            parts.append(f"{scheme_sep}{masked}@")
+            cursor = end
+        if not parts:
+            return text
+        parts.append(text[cursor:])
+        return "".join(parts)
 
     def _mask_known_credentials(
         self,
@@ -325,23 +449,15 @@ class Masker:
         origin_path: str | None,
         known_aliases: frozenset[str] | set[str] | None = None,
     ) -> str:
-        result = text
-        if "-----END " in result:
-            result = _PEM_RE.sub(
-                lambda m: self._mask_secret_token(
-                    m.group(0),
-                    origin_path=origin_path,
-                    known_aliases=known_aliases,
-                ),
-                result,
-            )
-        result = _URL_CREDS_RE.sub(
-            lambda m: self._mask_url_creds(
-                m,
-                origin_path=origin_path,
-                known_aliases=known_aliases,
-            ),
+        result = self._mask_pem_blocks(
+            text,
+            origin_path=origin_path,
+            known_aliases=known_aliases,
+        )
+        result = self._mask_url_creds(
             result,
+            origin_path=origin_path,
+            known_aliases=known_aliases,
         )
         result = _BEARER_RE.sub(
             lambda m: (

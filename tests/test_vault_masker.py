@@ -795,3 +795,84 @@ def test_scrub_url_creds_does_not_double_wrap_existing_alias(tmp_path: Path):
     assert f"app:pass{pw_alias}" not in extra
     assert "pass" not in extra
     assert len(v.all_secrets()) == 2
+
+
+def test_url_creds_prefixed_diff_flag_digit_dot_and_at_in_password(tmp_path: Path):
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x14" * 32)
+    m = Masker(v, cfg)
+
+    cases = [
+        ("-postgres://app:secret@localhost/db", "-postgres://$", "@localhost/db", "secret"),
+        ("+postgres://app:newsecret@localhost/db", "+postgres://$", "@localhost/db", "newsecret"),
+        ("--http://admin:hunter2@example.com", "--http://$", "@example.com", "hunter2"),
+        ("1http://admin:hunter2@example.com", "1http://$", "@example.com", "hunter2"),
+        (".http://admin:hunter2@example.com", ".http://$", "@example.com", "hunter2"),
+        ("postgres://app:p@ssw0rd@localhost/db", "postgres://$", "@localhost/db", "p@ssw0rd"),
+        ("postgres://a://b:nestedpw@localhost/db", "postgres://a://$", "@localhost/db", "nestedpw"),
+    ]
+    for raw, expected_prefix, expected_suffix, secret in cases:
+        masked = m.mask_text(raw)
+        assert secret not in masked
+        assert masked.startswith(expected_prefix) and masked.endswith(expected_suffix)
+        scrubbed = m.scrub_output(raw)
+        assert secret not in scrubbed
+        assert scrubbed.startswith(expected_prefix) and scrubbed.endswith(expected_suffix)
+
+    # .env.example also detects prefixed credential URLs via _matches_known_credential.
+    tpl = "OLD=-postgres://app:secret@localhost/db\nNEW=+postgres://app:newsecret@localhost/db\n"
+    tpl_out = m.mask_text(tpl, source_path=tmp_path / ".env.example")
+    assert "secret" not in tpl_out and "newsecret" not in tpl_out
+    assert "OLD=-postgres://$" in tpl_out
+    assert "NEW=+postgres://$" in tpl_out
+
+    # Existing alias in password stays preserved even with a diff prefix.
+    pw_alias = v.mask_value("diffPw", "secret", origin_path=str(tmp_path / ".env"))
+    assert (
+        m.scrub_output("+postgres://app:diffPw@localhost/db")
+        == f"+postgres://app:{pw_alias}@localhost/db"
+    )
+
+    # Non-letter scheme prefix with no ASCII letter is ignored; empty password stays untouched.
+    assert m.mask_text("123://app:secret@localhost/db") == "123://app:secret@localhost/db"
+    assert m.mask_text("postgres://app:@localhost/db") == "postgres://app:@localhost/db"
+
+
+def test_pem_and_url_scanners_linear_time_and_label_matching(tmp_path: Path):
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x15" * 32)
+    m = Masker(v, cfg)
+
+    pem_worst = "-----BEGIN PRIVATE KEY-----" * 2000 + "-----END "
+    t0 = time.perf_counter()
+    assert m.mask_text(pem_worst) == pem_worst
+    assert time.perf_counter() - t0 < 0.1
+
+    url_worst = "postgres://a:" + "b" * 10000
+    t0 = time.perf_counter()
+    assert m.mask_text(url_worst) == url_worst
+    assert time.perf_counter() - t0 < 0.1
+
+    # Repeated BEGIN headers with one matching END masks in linear time without hang.
+    pem_single_end = "-----BEGIN PRIVATE KEY-----" * 2000 + "-----END PRIVATE KEY-----"
+    t0 = time.perf_counter()
+    masked_pem = m.mask_text(pem_single_end)
+    assert time.perf_counter() - t0 < 0.1
+    assert masked_pem.startswith("$") and "BEGIN PRIVATE KEY" not in masked_pem
+
+    # Mismatched END label does not close a PRIVATE KEY block.
+    mismatched = "-----BEGIN RSA PRIVATE KEY-----\nbody\n-----END EC PRIVATE KEY-----"
+    assert m.mask_text(mismatched) == mismatched
+
+    # Leading invalid BEGIN header does not swallow a following valid PEM block.
+    valid_pem = "-----BEGIN PRIVATE KEY-----\nsecretkeybody\n-----END PRIVATE KEY-----"
+    prefixed_pem = f"-----BEGIN {valid_pem}"
+    masked_prefixed = m.mask_text(prefixed_pem)
+    assert "secretkeybody" not in masked_prefixed
+    assert masked_prefixed.startswith("-----BEGIN $")
+
+    # PGP PRIVATE KEY BLOCK label is still matched when END matches.
+    pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\npgpkeybody\n-----END PGP PRIVATE KEY BLOCK-----"
+    masked_pgp = m.mask_text(pgp)
+    assert "pgpkeybody" not in masked_pgp and masked_pgp.startswith("$")
+
