@@ -38,7 +38,7 @@ _URL_CREDS_RE = re.compile(
 )
 _BEARER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(Bearer[ \t]+)([A-Za-z0-9._~+/=-]{7,}[A-Za-z0-9_~+/=-])"
-    r"(?![A-Za-z0-9._~+/=-])"
+    r"(?![A-Za-z0-9_~+/=-]|\.[A-Za-z0-9._~+/=-])"
 )
 _TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])"),
@@ -129,6 +129,20 @@ def _scan_quoted_env_value(
 
 def _matches_known_credential(value: str) -> bool:
     return any(pattern.search(value) for pattern in _ALL_CREDENTIAL_PATTERNS)
+
+
+def _is_ascii_word_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _is_alias_boundary(text: str, start: int, end: int, prefix: str) -> bool:
+    if start > 0 and _is_ascii_word_char(text[start - 1]):
+        return False
+    if start >= len(prefix) and text[start - len(prefix) : start] == prefix:
+        return False
+    if end < len(text) and _is_ascii_word_char(text[end]):
+        return False
+    return True
 
 
 def _encoded_variants(value: str) -> tuple[str, ...]:
@@ -306,9 +320,37 @@ class Masker:
             for variant in _encoded_variants(value):
                 variant_to_alias.setdefault(variant, alias)
 
-        if variant_to_alias:
-            ordered = sorted(variant_to_alias, key=len, reverse=True)
-            pattern = re.compile("|".join(re.escape(variant) for variant in ordered))
-            result = pattern.sub(lambda m: variant_to_alias[m.group(0)], result)
+        preserve_aliases = sorted(
+            {tok for tok in self._vault.find_aliases_in_text(result) if self._vault.has_alias(tok)},
+            key=len,
+            reverse=True,
+        )
+        preserve_set = frozenset(preserve_aliases)
+        prefix = self._vault.alias_prefix
+        escaped_prefix = re.escape(prefix)
+
+        branches: list[tuple[int, int, str]] = [
+            (
+                len(alias),
+                0,
+                rf"(?<![A-Za-z0-9_])(?<!{escaped_prefix}){re.escape(alias)}(?![A-Za-z0-9_])",
+            )
+            for alias in preserve_aliases
+        ]
+        branches.extend((len(variant), 1, re.escape(variant)) for variant in variant_to_alias)
+
+        if branches:
+            branches.sort(key=lambda item: (-item[0], item[1]))
+            pattern = re.compile("|".join(expr for _, _, expr in branches))
+
+            def _replace(match: re.Match[str]) -> str:
+                token = match.group(0)
+                if token in preserve_set and _is_alias_boundary(
+                    result, match.start(), match.end(), prefix
+                ):
+                    return token
+                return variant_to_alias[token]
+
+            result = pattern.sub(_replace, result)
 
         return self._mask_known_credentials(result, origin_path=None)

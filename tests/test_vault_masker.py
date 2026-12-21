@@ -650,6 +650,22 @@ def test_known_credential_regexes_and_pem_multiline(tmp_path: Path):
     assert m.mask_text(f"Bearer {alias}") == f"Bearer {alias}"
     assert "task-description-long-value" in m.mask_text("task-description-long-value")
 
+    # Trailing periods after Bearer tokens (plain, dotted JWT, and in .env.example) stay outside.
+    plain_bearer = m.mask_text("Authorization: Bearer superSecretToken123.")
+    assert "superSecretToken123" not in plain_bearer
+    assert plain_bearer.startswith("Authorization: Bearer $") and plain_bearer.endswith(".")
+
+    jwt_bearer = m.mask_text(f"Authorization: Bearer {jwt}.")
+    assert jwt not in jwt_bearer
+    assert jwt_bearer.startswith("Authorization: Bearer $") and jwt_bearer.endswith(".")
+
+    tpl_bearer = m.mask_text(
+        "HDR=Bearer myBearerSecret99.\n",
+        source_path=tmp_path / ".env.example",
+    )
+    assert "myBearerSecret99" not in tpl_bearer
+    assert tpl_bearer.startswith("HDR=Bearer $") and tpl_bearer.endswith(".\n")
+
 
 def test_internal_identifiers_word_boundary_masking(tmp_path: Path):
     cfg_path = tmp_path / "config.toml"
@@ -675,13 +691,15 @@ def test_scrub_output_longest_first_and_unvaulted_regex(tmp_path: Path):
     long_sec = "alphaSecretExtended99"
     short_alias = v.mask_value(short_sec, "secret")
     long_alias = v.mask_value(long_sec, "secret")
-    # Raw bytes yielding '+' and '/' and '=' padding in base64
-    b64_sec = "ab+cd/ef?g"
+    # Secret whose UTF-8 bytes yield '+', '/', and '=' in standard Base64 (and '-', '_' in URL-safe).
+    b64_sec = "ab>cd?ef"
     b64_alias = v.mask_value(b64_sec, "secret")
     b64_std = base64.b64encode(b64_sec.encode()).decode()
     b64_std_stripped = b64_std.rstrip("=")
     b64_url = base64.urlsafe_b64encode(b64_sec.encode()).decode()
     b64_url_stripped = b64_url.rstrip("=")
+    assert "+" in b64_std and "/" in b64_std and b64_std.endswith("=")
+    assert "-" in b64_url and "_" in b64_url
 
     raw = (
         f"\x1b[33m{long_sec}\x1b[0m {short_sec} "
@@ -705,3 +723,23 @@ def test_scrub_output_longest_first_and_unvaulted_regex(tmp_path: Path):
     tiny_alias = v.mask_value("abc", "secret")
     tiny_b64 = base64.b64encode(b"abc").decode()  # "YWJj"
     assert m.scrub_output(f"v=abc b={tiny_b64}") == f"v={tiny_alias} b={tiny_b64}"
+
+    # Re-scrubbing must preserve valid aliases even when another secret matches the alias suffix.
+    suffix = long_alias[len(v.alias_prefix) :]
+    suffix_alias = v.mask_value(suffix, "secret")
+    assert m.scrub_output(f"{long_alias} {suffix}") == f"{long_alias} {suffix_alias}"
+    assert m.scrub_output(m.scrub_output(f"{long_alias} {suffix}")) == f"{long_alias} {suffix_alias}"
+
+    # Explicit alias/suffix collision check using literal "zh" vs "$zh".
+    vt = Vault(
+        tmp_path / "tiny_alias.sqlite",
+        b"\x11" * 32,
+        tokens_spec={"alias_prefix": "$", "alias_alphabet": "zh", "alias_min_len": 2},
+    )
+    mt = Masker(vt, cfg)
+    zh_holder = next(
+        a for i in range(100) if (a := vt.mask_value(f"seed-{i}", "secret")) == "$zh"
+    )
+    zh_secret_alias = vt.mask_value("zh", "secret")
+    assert mt.scrub_output(f"{zh_holder} zh") == f"{zh_holder} {zh_secret_alias}"
+    assert mt.scrub_output(f"{zh_holder} {zh_secret_alias}") == f"{zh_holder} {zh_secret_alias}"
