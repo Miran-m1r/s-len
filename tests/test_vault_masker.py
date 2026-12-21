@@ -747,3 +747,51 @@ def test_scrub_output_longest_first_and_unvaulted_regex(tmp_path: Path):
     zh_secret_alias = vt.mask_value("zh", "secret")
     assert mt.scrub_output(f"{zh_holder} zh") == f"{zh_holder} {zh_secret_alias}"
     assert mt.scrub_output(f"{zh_holder} {zh_secret_alias}") == f"{zh_holder} {zh_secret_alias}"
+
+
+def test_env_symlink_and_vertical_separators_masked(tmp_path: Path):
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x12" * 32)
+    m = Masker(v, cfg)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("SECRET_VAL=hunter2\n", encoding="utf-8")
+    link_to_env = tmp_path / "settings.txt"
+    link_to_env.symlink_to(env_file)
+    out = m.mask_text("SECRET_VAL=hunter2\n", source_path=link_to_env)
+    assert "hunter2" not in out
+    assert out.startswith("SECRET_VAL=$")
+    alias = out.strip().split("=", 1)[1]
+    assert v.resolve_alias(alias, sink=f"file:{env_file.resolve()}") == "hunter2"
+
+    # A symlink named .env pointing to .env.example still fails closed as an env file.
+    tpl_file = tmp_path / ".env.example"
+    tpl_file.write_text("SECRET_VAL=placeholder\n", encoding="utf-8")
+    env_link_to_tpl = tmp_path / "sub" / ".env"
+    env_link_to_tpl.parent.mkdir()
+    env_link_to_tpl.symlink_to(tpl_file)
+    assert "placeholder" not in m.mask_text("SECRET_VAL=placeholder\n", source_path=env_link_to_tpl)
+
+    # Vertical Unicode/control separators stay inside unquoted .env values and are masked.
+    for sep in ("\x0b", "\x0c", "\x85", "\u2028"):
+        raw = f"SECRET_VAL=part1{sep}part2\n"
+        masked = m.mask_text(raw, source_path=env_file)
+        assert "part1" not in masked and "part2" not in masked
+        assert sep not in masked
+
+
+def test_scrub_url_creds_does_not_double_wrap_existing_alias(tmp_path: Path):
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[tmp_path])
+    v = Vault(tmp_path / "vault.sqlite", b"\x13" * 32)
+    m = Masker(v, cfg)
+    pw_alias = v.mask_value("s3cr3tPw", "secret", origin_path=str(tmp_path / ".env"))
+
+    scrubbed = m.scrub_output("connecting to postgres://app:s3cr3tPw@localhost:5432/mydb")
+    assert scrubbed == f"connecting to postgres://app:{pw_alias}@localhost:5432/mydb"
+    assert v.all_secrets() == [(pw_alias, "s3cr3tPw")]
+
+    # If pwd contains extra characters around the alias, the credential pair is still masked.
+    extra = m.scrub_output(f"postgres://app:pass{pw_alias}@localhost:5432/mydb")
+    assert f"app:pass{pw_alias}" not in extra
+    assert "pass" not in extra
+    assert len(v.all_secrets()) == 2

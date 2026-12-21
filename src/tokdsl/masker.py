@@ -18,6 +18,7 @@ _ANSI_RE = re.compile(
     r"|\x1b[@-Z\\-_]"
 )
 _ENV_TEMPLATE_SUFFIXES: tuple[str, ...] = (".example", ".template", ".sample")
+_ENV_LINE_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+")
 _ENV_ASSIGN_RE = re.compile(
     r"^([ \t]*(?:export[ \t]+)?)([A-Za-z_][A-Za-z0-9_.-]*)([ \t]*=[ \t]*)(.*)$"
 )
@@ -34,7 +35,8 @@ _PEM_RE = re.compile(
     re.DOTALL,
 )
 _URL_CREDS_RE = re.compile(
-    r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s:/?#\"'<>()\[\]]*:[^\s/?#\"'<>()\[\]]+)@"
+    r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]*://)"
+    r"([^\s:/?#\"'<>()\[\]]*:[^\s/?#\"'<>()\[\]]+)@"
 )
 _BEARER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(Bearer[ \t]+)([A-Za-z0-9._~+/=-]{7,}[A-Za-z0-9_~+/=-])"
@@ -127,10 +129,6 @@ def _scan_quoted_env_value(
         buf += lines[idx]
 
 
-def _matches_known_credential(value: str) -> bool:
-    return any(pattern.search(value) for pattern in _ALL_CREDENTIAL_PATTERNS)
-
-
 def _is_ascii_word_char(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch == "_")
 
@@ -184,6 +182,40 @@ class Masker:
         else:
             self._ident_re = None
 
+    def _is_known_alias(
+        self,
+        token: str,
+        known_aliases: frozenset[str] | set[str] | None,
+    ) -> bool:
+        if known_aliases is not None:
+            return token in known_aliases
+        return self._vault.has_alias(token)
+
+    def _is_masked_url_creds(
+        self,
+        user_pwd: str,
+        known_aliases: frozenset[str] | set[str] | None = None,
+    ) -> bool:
+        if ":" not in user_pwd:
+            return False
+        _, pwd = user_pwd.split(":", 1)
+        return self._is_known_alias(pwd, known_aliases)
+
+    def _matches_known_credential(self, value: str) -> bool:
+        for pattern in _ALL_CREDENTIAL_PATTERNS:
+            if pattern is _PEM_RE and "-----END " not in value:
+                continue
+            if pattern is _URL_CREDS_RE:
+                if any(
+                    not self._is_masked_url_creds(match.group(2))
+                    for match in _URL_CREDS_RE.finditer(value)
+                ):
+                    return True
+                continue
+            if pattern.search(value):
+                return True
+        return False
+
     def _should_mask_env_value(self, key: str, value: str) -> bool:
         if not value or self._vault.has_alias(value):
             return False
@@ -195,12 +227,12 @@ class Masker:
             return True
         if _SENSITIVE_KEY_RE.search(key):
             return True
-        if _matches_known_credential(value):
+        if self._matches_known_credential(value):
             return True
         return len(value) >= _MIN_ENTROPY_LEN and shannon_entropy(value) >= _MIN_ENTROPY_BITS
 
     def _mask_env_text(self, text: str, *, origin_path: str) -> str:
-        lines = text.splitlines(keepends=True)
+        lines = _ENV_LINE_RE.findall(text)
         out: list[str] = []
         i = 0
 
@@ -258,31 +290,73 @@ class Masker:
 
         return "".join(out)
 
-    def _mask_secret_token(self, token: str, *, origin_path: str | None) -> str:
-        if self._vault.has_alias(token):
+    def _mask_secret_token(
+        self,
+        token: str,
+        *,
+        origin_path: str | None,
+        known_aliases: frozenset[str] | set[str] | None = None,
+    ) -> str:
+        if self._is_known_alias(token, known_aliases):
             return token
         return self._vault.mask_value(token, "secret", origin_path=origin_path)
 
-    def _mask_known_credentials(self, text: str, *, origin_path: str | None) -> str:
-        result = _PEM_RE.sub(
-            lambda m: self._mask_secret_token(m.group(0), origin_path=origin_path),
-            text,
+    def _mask_url_creds(
+        self,
+        match: re.Match[str],
+        *,
+        origin_path: str | None,
+        known_aliases: frozenset[str] | set[str] | None = None,
+    ) -> str:
+        scheme, user_pwd = match.group(1), match.group(2)
+        if self._is_masked_url_creds(user_pwd, known_aliases):
+            return match.group(0)
+        masked = self._mask_secret_token(
+            user_pwd,
+            origin_path=origin_path,
+            known_aliases=known_aliases,
         )
+        return f"{scheme}{masked}@"
+
+    def _mask_known_credentials(
+        self,
+        text: str,
+        *,
+        origin_path: str | None,
+        known_aliases: frozenset[str] | set[str] | None = None,
+    ) -> str:
+        result = text
+        if "-----END " in result:
+            result = _PEM_RE.sub(
+                lambda m: self._mask_secret_token(
+                    m.group(0),
+                    origin_path=origin_path,
+                    known_aliases=known_aliases,
+                ),
+                result,
+            )
         result = _URL_CREDS_RE.sub(
-            lambda m: (
-                f"{m.group(1)}{self._mask_secret_token(m.group(2), origin_path=origin_path)}@"
+            lambda m: self._mask_url_creds(
+                m,
+                origin_path=origin_path,
+                known_aliases=known_aliases,
             ),
             result,
         )
         result = _BEARER_RE.sub(
             lambda m: (
-                f"{m.group(1)}{self._mask_secret_token(m.group(2), origin_path=origin_path)}"
+                f"{m.group(1)}"
+                f"{self._mask_secret_token(m.group(2), origin_path=origin_path, known_aliases=known_aliases)}"
             ),
             result,
         )
         for pattern in _TOKEN_PATTERNS:
             result = pattern.sub(
-                lambda m: self._mask_secret_token(m.group(0), origin_path=origin_path),
+                lambda m: self._mask_secret_token(
+                    m.group(0),
+                    origin_path=origin_path,
+                    known_aliases=known_aliases,
+                ),
                 result,
             )
         return result
@@ -302,8 +376,13 @@ class Masker:
     def mask_text(self, text: str, *, source_path: Path | None = None) -> str:
         """Strip ANSI and mask .env values, known credentials, and configured identifiers."""
         result = strip_ansi(text)
-        origin_path = str(source_path.resolve()) if source_path is not None else None
-        if source_path is not None and is_env_file(source_path) and origin_path is not None:
+        resolved_path = source_path.resolve() if source_path is not None else None
+        origin_path = str(resolved_path) if resolved_path is not None else None
+        if (
+            source_path is not None
+            and resolved_path is not None
+            and (is_env_file(source_path) or is_env_file(resolved_path))
+        ):
             result = self._mask_env_text(result, origin_path=origin_path)
         result = self._mask_known_credentials(result, origin_path=origin_path)
         result = self._mask_internal_identifiers(result, origin_path=origin_path)
@@ -354,4 +433,8 @@ class Masker:
 
             result = pattern.sub(_replace, result)
 
-        return self._mask_known_credentials(result, origin_path=None)
+        return self._mask_known_credentials(
+            result,
+            origin_path=None,
+            known_aliases=known_aliases,
+        )
