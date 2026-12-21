@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tokdsl.config import Config
-from tokdsl.masker import Masker, is_env_file, is_env_template
+from tokdsl.masker import Masker
 from tokdsl.vault import UnmaskDeniedError, Vault
 
 PATCH_FIND_MARKER = "<<<FIND"
@@ -907,20 +907,6 @@ def _handle_fs_tree(ctx: _ExecCtx) -> MacroResult:
     )
 
 
-def _mask_grep_output(text: str, masker: Masker) -> str:
-    masked_lines: list[str] = []
-    for line in text.splitlines():
-        if "\x00" in line:
-            rel_path, rest = line.split("\x00", 1)
-            lineno, sep, content = rest.partition(":")
-            if sep and lineno.isdigit():
-                clean = masker.mask_text(masker.scrub_output(content))
-                masked_lines.append(f"{rel_path}:{lineno}:{clean}")
-                continue
-        masked_lines.append(masker.mask_text(masker.scrub_output(line)))
-    return "\n".join(masked_lines)
-
-
 def _grep_files_python(
     file_entries: list[tuple[Path, Path, bool]],
     base_dir: Path,
@@ -934,10 +920,13 @@ def _grep_files_python(
         data, err = _read_regular_file_bytes(file_resolved)
         if data is None or err is not None:
             continue
-        text = masker.mask_text(
+        # Mask first so .env provenance/smart-mode apply, then scrub any already-vaulted
+        # unprefixed secrets copied into non-.env files or templates.
+        masked = masker.mask_text(
             data.decode("utf-8", errors="replace"),
             source_path=file_candidate,
         )
+        text = masker.scrub_output(masked)
         rel = (
             file_candidate.name
             if is_explicit_target
@@ -949,14 +938,12 @@ def _grep_files_python(
     return matches
 
 
-def _collect_dir_files(base_dir: Path, *, env_only: bool) -> list[tuple[Path, Path, bool]]:
+def _collect_dir_files(base_dir: Path) -> list[tuple[Path, Path, bool]]:
     entries: list[tuple[Path, Path, bool]] = []
     for dirpath, dirnames, filenames in os.walk(base_dir, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d not in _TREE_SKIP_DIRS)
         for name in sorted(filenames):
             entry = Path(dirpath) / name
-            if env_only and not (is_env_file(entry) or is_env_template(entry)):
-                continue
             entries.append((entry, entry, False))
     return entries
 
@@ -966,80 +953,6 @@ def _handle_fs_grep(ctx: _ExecCtx) -> MacroResult:
     target = raw_path if raw_path is not None else "."
     candidate, resolved, tier = _check_fs_path(ctx, target)
     _refuse_secret_aliases((pattern,), ctx.vault, sink="fs:grep", preview=f"{ctx.spec.op} <pattern>")
-
-    is_single_file = resolved.is_file()
-    is_env_target = is_single_file and (is_env_file(candidate) or is_env_file(resolved))
-
-    if shutil.which("rg") is not None and not is_env_target:
-        cwd = resolved if resolved.is_dir() else resolved.parent
-        rg_argv = [
-            "rg",
-            "-n",
-            "--null",
-            "--with-filename",
-            "--no-heading",
-            "--color=never",
-        ]
-        if resolved.is_dir():
-            # Exclude all .env/.env.* from raw rg so secrets never leak via regex oracles
-            # or multiline matches; search them via mask-before-search Python below.
-            rg_argv.extend(["--iglob", "!.env", "--iglob", "!.env.*"])
-        rg_argv.extend(["--", pattern, str(resolved)])
-
-        res = _run_argv(
-            rg_argv,
-            cwd=cwd,
-            timeout=ctx.timeout,
-            tier=tier,
-            compressor=ctx.spec.output_compressor,
-        )
-        rg_no_match = res.exit_code == 1 and not res.stderr
-        if not res.ok and not rg_no_match:
-            return MacroResult(
-                ok=False,
-                exit_code=res.exit_code,
-                stdout=_mask_grep_output(res.stdout, ctx.masker),
-                stderr=ctx.masker.mask_text(ctx.masker.scrub_output(res.stderr)),
-                redacted_argv=res.redacted_argv,
-                tier=res.tier,
-                compressor=res.compressor,
-                source_path=candidate,
-            )
-
-        out_lines: list[str] = []
-        if res.stdout:
-            masked_rg = _mask_grep_output(res.stdout, ctx.masker)
-            if masked_rg:
-                out_lines.append(masked_rg)
-
-        if resolved.is_dir():
-            env_entries = _collect_dir_files(resolved, env_only=True)
-            if env_entries:
-                try:
-                    regex = re.compile(pattern)
-                except re.error as exc:
-                    return MacroResult(
-                        ok=False,
-                        exit_code=2,
-                        stdout="",
-                        stderr=f"invalid regex: {exc}",
-                        redacted_argv=(ctx.spec.op, pattern, target),
-                        tier=tier,
-                        compressor=ctx.spec.output_compressor,
-                        source_path=candidate,
-                    )
-                out_lines.extend(_grep_files_python(env_entries, resolved, regex, ctx.masker))
-
-        return MacroResult(
-            ok=True,
-            exit_code=0,
-            stdout="\n".join(out_lines),
-            stderr=ctx.masker.mask_text(ctx.masker.scrub_output(res.stderr)),
-            redacted_argv=res.redacted_argv,
-            tier=res.tier,
-            compressor=res.compressor,
-            source_path=candidate,
-        )
 
     try:
         regex = re.compile(pattern)
@@ -1054,10 +967,10 @@ def _handle_fs_grep(ctx: _ExecCtx) -> MacroResult:
             compressor=ctx.spec.output_compressor,
             source_path=candidate,
         )
-    if is_single_file:
+    if resolved.is_file():
         file_entries = [(candidate, resolved, True)]
     elif resolved.is_dir():
-        file_entries = _collect_dir_files(resolved, env_only=False)
+        file_entries = _collect_dir_files(resolved)
     else:
         file_entries = []
     matches = _grep_files_python(file_entries, resolved, regex, ctx.masker)

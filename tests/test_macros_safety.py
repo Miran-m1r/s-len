@@ -683,38 +683,24 @@ def test_http_redirect_block_and_echo_scrub_and_os_ps_and_rg(tmp_path: Path):
         )
     assert ps_res.ok and "launchd" in ps_res.stdout
 
-    # rg exit code 1 with empty stderr is treated as ok (no matches); .env lines are smart-masked.
+    # Directory grep always uses mask-before-search Python (never invokes subprocess/rg).
     env_file = root / ".env"
     env_secret = "notprefixedbutlongsecret"
     env_file.write_text(f"MY_SECRET={env_secret}\n", encoding="utf-8")
     with (
         patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
-        patch(
-            "tokdsl.macros.subprocess.run",
-            return_value=subprocess.CompletedProcess(["rg"], 1, "", ""),
-        ),
+        patch("tokdsl.macros.subprocess.run") as mock_rg,
     ):
         no_match = execute_macro(
             macros["g"], ("absent", str(root)), None, config=cfg, vault=vault, masker=masker, allow_t2=False
         )
-    assert no_match.ok and no_match.exit_code == 0 and no_match.stdout == ""
-
-    # Directory grep excludes .env* from raw rg and searches them via mask-before-search Python.
-    with (
-        patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
-        patch(
-            "tokdsl.macros.subprocess.run",
-            return_value=subprocess.CompletedProcess(["rg"], 1, "", ""),
-        ) as mock_rg,
-    ):
-        rg_env = execute_macro(
+        dir_env = execute_macro(
             macros["g"], ("MY_SECRET", str(root)), None, config=cfg, vault=vault, masker=masker, allow_t2=False
         )
-    called_argv = mock_rg.call_args.args[0]
-    assert "--null" in called_argv
-    assert "--iglob" in called_argv and "!.env" in called_argv and "!.env.*" in called_argv
-    assert rg_env.ok and env_secret not in rg_env.stdout
-    assert ".env:1:MY_SECRET=" in rg_env.stdout
+    mock_rg.assert_not_called()
+    assert no_match.ok and no_match.exit_code == 0 and no_match.stdout == ""
+    assert dir_env.ok and env_secret not in dir_env.stdout
+    assert ".env:1:MY_SECRET=" in dir_env.stdout
 
 
 def test_fix_round1_regressions(tmp_path: Path):
@@ -940,29 +926,52 @@ def test_fix_round2_regressions(tmp_path: Path):
         )
     assert grep_alias_exc.value.tier == RiskTier.T2
 
-    # 1b. rg --null colon-path parsing.
+    # 1b. Non-.env multiline PEM private key & copied unprefixed vaulted secret cannot leak or be probed.
+    pem_file = root / "key.pem"
+    pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQInteriorLine"
+    pem_file.write_text(
+        f"-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----\n",
+        encoding="utf-8",
+    )
+    notes_file = root / "notes.txt"
+    notes_file.write_text(f"copied={env_secret}\n", encoding="utf-8")
     with (
         patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
-        patch(
-            "tokdsl.macros.subprocess.run",
-            return_value=subprocess.CompletedProcess(
-                ["rg"], 0, "dir/a:b.txt\x0012:hello:world\n", ""
-            ),
-        ) as mock_rg,
+        patch("tokdsl.macros.subprocess.run") as mock_rg,
     ):
-        colon = execute_macro(
+        pem_probe = execute_macro(
             macros["g"],
-            ("hello", str(root)),
+            ("InteriorLine", str(pem_file)),
             None,
             config=cfg,
             vault=vault,
             masker=masker,
             allow_t2=False,
         )
-    called_argv = mock_rg.call_args.args[0]
-    assert "--null" in called_argv
-    assert "--iglob" in called_argv and "!.env" in called_argv and "!.env.*" in called_argv
-    assert colon.ok and colon.stdout.splitlines()[0] == "dir/a:b.txt:12:hello:world"
+        notes_probe = execute_macro(
+            macros["g"],
+            ("notprefixed", str(notes_file)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+        dir_probe = execute_macro(
+            macros["g"],
+            ("copied=", str(root)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+    mock_rg.assert_not_called()
+    assert pem_probe.ok and pem_probe.stdout == ""
+    assert notes_probe.ok and notes_probe.stdout == ""
+    assert dir_probe.ok
+    assert env_secret not in dir_probe.stdout
+    assert f"notes.txt:1:copied={expected_alias}" == dir_probe.stdout
 
     # 2. os.clip_get scrubs unprefixed vault secret and its Base64-encoded variant.
     plain_secret = "unprefixed-vault-secret-999"
