@@ -1,0 +1,204 @@
+"""Command-line entry point for tokdsl."""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import errno
+import importlib
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+from tokdsl.config import Config, load_config
+from tokdsl.engine import Engine
+from tokdsl.mcp_server import serve_stdio
+from tokdsl.session import SessionStore
+
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _use_keychain() -> bool:
+    return os.environ.get("TOKDSL_NO_KEYCHAIN") != "1"
+
+
+def _add_config_args(
+    parser: argparse.ArgumentParser,
+    *,
+    with_roots: bool = False,
+    with_session: bool = False,
+    default_session: str | None = "default",
+) -> None:
+    if with_roots:
+        parser.add_argument("--root", action="append", default=[], dest="roots", metavar="PATH")
+    parser.add_argument("--config", default=None, metavar="PATH")
+    if with_session:
+        parser.add_argument("--session", default=default_session, metavar="ID")
+
+
+def _load_cfg(args: argparse.Namespace) -> Config:
+    roots = [Path(p) for p in args.roots] if getattr(args, "roots", None) else None
+    config_path = Path(args.config) if args.config else None
+    return load_config(config_path=config_path, cli_roots=roots)
+
+
+def _build_engine(args: argparse.Namespace) -> Engine:
+    return Engine(_load_cfg(args), use_keychain=_use_keychain())
+
+
+def _write_line_output(text: str) -> None:
+    if not text:
+        return
+    sys.stdout.write(text if text.endswith("\n") else f"{text}\n")
+    sys.stdout.flush()
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    engine = _build_engine(args)
+    if args.session is not None and _SESSION_ID_RE.fullmatch(args.session) is None:
+        raise ValueError(f"Invalid session_id: {args.session!r}")
+    serve_stdio(engine, session_id=args.session)
+    return 0
+
+
+def _cmd_exec(args: argparse.Namespace) -> int:
+    script = sys.stdin.read() if (args.script is None or args.script == "-") else args.script
+    engine = _build_engine(args)
+    out = engine.execute(script, allow_t2=args.t2, session_id=args.session)
+    _write_line_output(out)
+    return 0
+
+
+def _cmd_wrap(args: argparse.Namespace) -> int:
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("wrap requires a command after --", file=sys.stderr)
+        return 2
+    engine = _build_engine(args)
+    out = engine.wrap_command(cmd, session_id=args.session, compressor=args.compressor)
+    _write_line_output(out)
+    return 0
+
+
+def _cmd_mask(args: argparse.Namespace) -> int:
+    text = sys.stdin.read()
+    engine = _build_engine(args)
+    source = Path(args.source) if args.source else None
+    sys.stdout.write(engine.mask_stdin(text, source_path=source))
+    sys.stdout.flush()
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    if args.tail <= 0:
+        print("--tail must be a positive integer", file=sys.stderr)
+        return 2
+    cfg = _load_cfg(args)
+    if cfg.audit_path.is_symlink():
+        raise PermissionError(f"Audit log must not be a symlink: {cfg.audit_path}")
+    if not cfg.audit_path.exists():
+        return 0
+    try:
+        fd = os.open(cfg.audit_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Audit log must not be a symlink: {cfg.audit_path}") from exc
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise PermissionError(f"Audit log must be a regular file: {cfg.audit_path}")
+        tail_lines = collections.deque(fh, maxlen=args.tail)
+    for line in tail_lines:
+        sys.stdout.write(line if line.endswith("\n") else f"{line}\n")
+    sys.stdout.flush()
+    return 0
+
+
+def _cmd_reset(args: argparse.Namespace) -> int:
+    session_id = args.session
+    if _SESSION_ID_RE.fullmatch(session_id) is None:
+        raise ValueError(f"Invalid session_id: {session_id!r}")
+    cfg = _load_cfg(args)
+    if cfg.session_dir.is_symlink():
+        raise PermissionError(f"session_dir must not be a symlink: {cfg.session_dir}")
+    db_path = cfg.session_dir / f"{session_id}.sqlite"
+    if db_path.exists() or db_path.is_symlink():
+        SessionStore(cfg.session_dir, session_id, ttl_seconds=cfg.session_ttl_seconds).reset_defs()
+    sys.stdout.write(f"ok rst {session_id}\n")
+    sys.stdout.flush()
+    return 0
+
+
+def _cmd_bench(_args: argparse.Namespace) -> int:
+    try:
+        benchmark = importlib.import_module("tokdsl.benchmark")
+    except ModuleNotFoundError as exc:
+        if exc.name == "tokdsl.benchmark":
+            print("tokdsl.benchmark is not yet available", file=sys.stderr)
+            return 2
+        raise
+    entry = getattr(benchmark, "main", None)
+    if callable(entry):
+        rc = entry()
+        return 0 if rc is None else int(rc)
+    print("tokdsl.benchmark has no main() entry point", file=sys.stderr)
+    return 2
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tokdsl", description="tokdsl CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_mcp = sub.add_parser("mcp", help="Run stdio MCP server")
+    _add_config_args(p_mcp, with_roots=True, with_session=True, default_session=None)
+    p_mcp.set_defaults(func=_cmd_mcp)
+
+    p_exec = sub.add_parser("exec", help="Execute a DSL script or stdin")
+    p_exec.add_argument("--t2", action="store_true", help="Allow T2 operations")
+    _add_config_args(p_exec, with_roots=True, with_session=True, default_session="default")
+    p_exec.add_argument("script", nargs="?", default=None, help="DSL script or '-' for stdin")
+    p_exec.set_defaults(func=_cmd_exec)
+
+    p_wrap = sub.add_parser("wrap", help="Run command with scrubbing and compression")
+    p_wrap.add_argument("--compressor", default="dedup", metavar="NAME")
+    _add_config_args(p_wrap, with_roots=True, with_session=True, default_session="default")
+    p_wrap.add_argument("cmd", nargs=argparse.REMAINDER, help="Command after --")
+    p_wrap.set_defaults(func=_cmd_wrap)
+
+    p_mask = sub.add_parser("mask", help="Mask secrets read from stdin")
+    p_mask.add_argument("--source", default=None, metavar="PATH")
+    _add_config_args(p_mask, with_roots=True)
+    p_mask.set_defaults(func=_cmd_mask)
+
+    p_audit = sub.add_parser("audit", help="Print recent audit log entries")
+    p_audit.add_argument("--tail", type=int, default=20, metavar="N")
+    _add_config_args(p_audit)
+    p_audit.set_defaults(func=_cmd_audit)
+
+    p_reset = sub.add_parser("reset", help="Reset session def bindings")
+    _add_config_args(p_reset, with_session=True, default_session="default")
+    p_reset.set_defaults(func=_cmd_reset)
+
+    p_bench = sub.add_parser("bench", help="Run offline benchmark suite")
+    p_bench.set_defaults(func=_cmd_bench)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments and dispatch the requested subcommand."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (ValueError, PermissionError, FileNotFoundError, OSError) as exc:
+        print(f"tokdsl: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
