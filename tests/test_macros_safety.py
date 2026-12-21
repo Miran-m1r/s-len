@@ -699,3 +699,171 @@ def test_http_redirect_block_and_echo_scrub_and_os_ps_and_rg(tmp_path: Path):
         )
     assert rg_env.ok and env_secret not in rg_env.stdout
 
+
+def test_fix_round1_regressions(tmp_path: Path):
+    import urllib.error
+    from tokdsl.macros import _SafeRedirectHandler
+
+    toml = 'allowed_http_hosts = ["api.example.com"]\n'
+    root, cfg, vault, masker, macros = _ctx(tmp_path, config_toml=toml)
+
+    # 1a. Single-file rg grep on .env with non-prefixed secret.
+    env_file = root / ".env"
+    env_secret = "notprefixedbutlongsecret"
+    env_file.write_text(f"MY_SECRET={env_secret}\n", encoding="utf-8")
+    with (
+        patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
+        patch(
+            "tokdsl.macros.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["rg"], 0, f"{env_file}:1:MY_SECRET={env_secret}\n", ""
+            ),
+        ),
+    ):
+        rg_single = execute_macro(
+            macros["g"],
+            ("MY_SECRET", str(env_file)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+    assert rg_single.ok
+    assert env_secret not in rg_single.stdout
+    assert "MY_SECRET=" in rg_single.stdout
+    assert rg_single.stdout.startswith(f"{env_file}:1:MY_SECRET=")
+
+    # 1b & 1c. Symlink .env -> settings.txt grep via both rg and Python fallback.
+    symlink_dir = root / "sym"
+    symlink_dir.mkdir()
+    real_settings = symlink_dir / "settings.txt"
+    sym_secret = "anotherunprefixedsecretval"
+    real_settings.write_text(f"APP_SECRET={sym_secret}\n", encoding="utf-8")
+    env_link = symlink_dir / ".env"
+    env_link.symlink_to(real_settings)
+
+    with (
+        patch("tokdsl.macros.shutil.which", return_value="/usr/bin/rg"),
+        patch(
+            "tokdsl.macros.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                ["rg"], 0, f"{real_settings}:1:APP_SECRET={sym_secret}\n", ""
+            ),
+        ),
+    ):
+        rg_sym = execute_macro(
+            macros["g"],
+            ("APP_SECRET", str(env_link)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+    assert rg_sym.ok
+    assert sym_secret not in rg_sym.stdout
+    assert "APP_SECRET=" in rg_sym.stdout
+
+    with patch("tokdsl.macros.shutil.which", return_value=None):
+        py_sym = execute_macro(
+            macros["g"],
+            ("APP_SECRET", str(env_link)),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+    assert py_sym.ok
+    assert sym_secret not in py_sym.stdout
+    assert py_sym.stdout.startswith(".env:1:APP_SECRET=")
+
+    # 2. Alias boundary checks in _unmask_text_for_sink via fs.write.
+    target = root / "boundary.env"
+    secret = "boundary-secret-xyz-123"
+    alias = vault.mask_value(secret, "secret", origin_path=str(target.resolve()), origin_key="K")
+    body = f"K={alias}\nPREFIX={alias}suffix\nDOUBLE=${alias}\n"
+    w_res = execute_macro(
+        macros["w"],
+        (str(target),),
+        body,
+        config=cfg,
+        vault=vault,
+        masker=masker,
+        allow_t2=False,
+    )
+    assert w_res.ok
+    assert target.read_text(encoding="utf-8") == (
+        f"K={secret}\nPREFIX={alias}suffix\nDOUBLE=${alias}\n"
+    )
+
+    # 3. Cross-host redirects blocked on T0 and unlisted hosts blocked on T2; creds blocked.
+    local_handler = _SafeRedirectHandler(
+        block_all=False,
+        origin_host="127.0.0.1",
+        allow_t2=False,
+        allowed_http_hosts=frozenset({"api.example.com"}),
+    )
+    with pytest.raises(urllib.error.URLError):
+        local_handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example.org/")
+    with pytest.raises(urllib.error.URLError):
+        local_handler.redirect_request(
+            None, None, 302, "Found", {}, "http://user:pw@127.0.0.1:8000/next"
+        )
+
+    t2_handler = _SafeRedirectHandler(
+        block_all=False,
+        origin_host="api.example.com",
+        allow_t2=True,
+        allowed_http_hosts=frozenset({"api.example.com"}),
+    )
+    with pytest.raises(urllib.error.URLError):
+        t2_handler.redirect_request(None, None, 302, "Found", {}, "https://evil.example.org/")
+
+    # 4. Plaintext URL credentials escalate to T2 and redact argv without leaking password.
+    with pytest.raises(PolicyDeniedError) as cred_exc:
+        execute_macro(
+            macros["http"],
+            ("http://admin:hunter2@127.0.0.1:8000/",),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=False,
+        )
+    assert cred_exc.value.tier == RiskTier.T2
+    assert "hunter2" not in cred_exc.value.preview
+    assert "hunter2" not in str(cred_exc.value)
+
+    class _OkResp:
+        status = 200
+
+        def read(self):
+            return b"ok"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch(
+        "tokdsl.macros._build_http_opener",
+        return_value=SimpleNamespace(open=lambda req, timeout=30: _OkResp()),
+    ) as mock_opener:
+        cred_ok = execute_macro(
+            macros["http"],
+            ("http://admin:hunter2@127.0.0.1:8000/",),
+            None,
+            config=cfg,
+            vault=vault,
+            masker=masker,
+            allow_t2=True,
+        )
+    assert cred_ok.ok
+    assert all("hunter2" not in part for part in cred_ok.redacted_argv)
+    assert all("admin" not in part for part in cred_ok.redacted_argv)
+    assert mock_opener.call_args.kwargs.get("block_redirects") is True
+
+

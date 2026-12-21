@@ -419,7 +419,11 @@ def _unmask_text_for_sink(
         mapping[alias] = secret_value
         resolved_pairs.append((alias, secret_value))
 
-    pattern = re.compile("|".join(re.escape(a) for a in sorted(mapping, key=len, reverse=True)))
+    escaped_prefix = re.escape(vault.alias_prefix)
+    alternatives = "|".join(re.escape(a) for a in sorted(mapping, key=len, reverse=True))
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9_])(?<!{escaped_prefix})(?:{alternatives})(?![A-Za-z0-9_])"
+    )
     unmasked = pattern.sub(lambda m: mapping[m.group(0)], text)
     return unmasked, resolved_pairs
 
@@ -903,22 +907,33 @@ def _handle_fs_tree(ctx: _ExecCtx) -> MacroResult:
     )
 
 
-def _mask_grep_output(text: str, base_dir: Path, target_file: Path | None, masker: Masker) -> str:
-    if target_file is not None:
-        return masker.mask_text(text, source_path=target_file)
+def _mask_grep_output(
+    text: str,
+    base_dir: Path,
+    candidate: Path,
+    is_single_file: bool,
+    masker: Masker,
+) -> str:
     masked_lines: list[str] = []
     for line in text.splitlines():
         parts = line.split(":", 2)
         if len(parts) == 3 and parts[1].isdigit():
             rel_path, lineno, content = parts
-            candidate = Path(rel_path)
-            if not candidate.is_absolute():
-                candidate = base_dir / candidate
-            if is_env_file(candidate) or is_env_file(candidate.resolve(strict=False)):
-                content = masker.mask_text(content, source_path=candidate)
-                masked_lines.append(f"{rel_path}:{lineno}:{content}")
-                continue
-        masked_lines.append(masker.mask_text(line))
+            if is_single_file:
+                file_candidate = candidate
+            else:
+                file_candidate = Path(rel_path)
+                if not file_candidate.is_absolute():
+                    file_candidate = base_dir / file_candidate
+            if is_env_file(file_candidate) or is_env_file(file_candidate.resolve(strict=False)):
+                content = masker.mask_text(content, source_path=file_candidate)
+            else:
+                content = masker.mask_text(content)
+            masked_lines.append(f"{rel_path}:{lineno}:{content}")
+            continue
+        masked_lines.append(
+            masker.mask_text(line, source_path=candidate if is_single_file else None)
+        )
     return "\n".join(masked_lines)
 
 
@@ -928,6 +943,7 @@ def _handle_fs_grep(ctx: _ExecCtx) -> MacroResult:
     candidate, resolved, tier = _check_fs_path(ctx, target)
     _refuse_secret_aliases((pattern,), ctx.vault, sink="fs:grep", preview=f"{ctx.spec.op} <pattern>")
     if shutil.which("rg") is not None:
+        is_single_file = resolved.is_file()
         cwd = resolved if resolved.is_dir() else resolved.parent
         res = _run_argv(
             [
@@ -956,11 +972,10 @@ def _handle_fs_grep(ctx: _ExecCtx) -> MacroResult:
                 compressor=res.compressor,
                 source_path=candidate,
             )
-        target_file = resolved if resolved.is_file() else None
         return MacroResult(
             ok=res.ok,
             exit_code=res.exit_code,
-            stdout=_mask_grep_output(res.stdout, cwd, target_file, ctx.masker),
+            stdout=_mask_grep_output(res.stdout, cwd, candidate, is_single_file, ctx.masker),
             stderr=ctx.masker.mask_text(res.stderr),
             redacted_argv=res.redacted_argv,
             tier=res.tier,
@@ -981,22 +996,30 @@ def _handle_fs_grep(ctx: _ExecCtx) -> MacroResult:
             source_path=candidate,
         )
     matches: list[str] = []
-    files: list[Path] = []
+    file_entries: list[tuple[Path, Path, bool]] = []
     if resolved.is_file():
-        files.append(resolved)
+        file_entries.append((candidate, resolved, True))
     elif resolved.is_dir():
         for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
             dirnames[:] = sorted(d for d in dirnames if d not in _TREE_SKIP_DIRS)
             for name in sorted(filenames):
-                files.append(Path(dirpath) / name)
-    for file_path in files:
-        if file_path.is_symlink():
+                entry = Path(dirpath) / name
+                file_entries.append((entry, entry, False))
+    for file_candidate, file_resolved, is_explicit_target in file_entries:
+        if not is_explicit_target and file_candidate.is_symlink():
             continue
-        data, err = _read_regular_file_bytes(file_path)
+        data, err = _read_regular_file_bytes(file_resolved)
         if data is None or err is not None:
             continue
-        text = ctx.masker.mask_text(data.decode("utf-8", errors="replace"), source_path=file_path)
-        rel = file_path.relative_to(resolved).as_posix() if resolved.is_dir() else file_path.name
+        text = ctx.masker.mask_text(
+            data.decode("utf-8", errors="replace"),
+            source_path=file_candidate,
+        )
+        rel = (
+            file_candidate.name
+            if is_explicit_target
+            else file_resolved.relative_to(resolved).as_posix()
+        )
         for lineno, line in enumerate(text.splitlines(), 1):
             if regex.search(line):
                 matches.append(f"{rel}:{lineno}:{line}")
@@ -1615,23 +1638,73 @@ def _handle_os_env_names(ctx: _ExecCtx) -> MacroResult:
 # ---------------------------------------------------------------------------
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects to non-http(s) schemes or any redirect when unmasking secrets."""
+def _redact_url_creds(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.username is None and parsed.password is None:
+        return url
+    hostport = parsed.netloc.rsplit("@", 1)[-1]
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, f"[REDACTED]@{hostport}", parsed.path, parsed.query, parsed.fragment)
+    )
 
-    def __init__(self, *, block_all: bool = False) -> None:
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse unsafe, credentialed, cross-host/T2-bypassing, or authenticated redirects."""
+
+    def __init__(
+        self,
+        *,
+        block_all: bool = False,
+        origin_host: str = "",
+        allow_t2: bool = False,
+        allowed_http_hosts: frozenset[str] = frozenset(),
+    ) -> None:
         self._block_all = block_all
+        self._origin_host = origin_host.lower()
+        self._allow_t2 = allow_t2
+        self._allowed_http_hosts = frozenset(h.lower() for h in allowed_http_hosts)
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if self._block_all:
             raise urllib.error.URLError("refused redirect for authenticated request")
-        scheme = urllib.parse.urlsplit(newurl).scheme.lower()
+        parsed = urllib.parse.urlsplit(newurl)
+        scheme = parsed.scheme.lower()
         if scheme not in ("http", "https"):
             raise urllib.error.URLError(f"refused redirect to scheme {scheme!r}")
+        if parsed.username is not None or parsed.password is not None:
+            raise urllib.error.URLError("refused redirect with embedded credentials")
+        target_host = (parsed.hostname or "").lower()
+        if not target_host:
+            raise urllib.error.URLError("refused redirect without target host")
+        if target_host != self._origin_host:
+            if not self._allow_t2:
+                raise urllib.error.URLError(
+                    f"refused cross-host redirect to {target_host!r} without T2"
+                )
+            if target_host not in _LOCAL_HOSTS and (
+                not self._allowed_http_hosts or target_host not in self._allowed_http_hosts
+            ):
+                raise urllib.error.URLError(
+                    f"refused redirect to unlisted host {target_host!r}"
+                )
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _build_http_opener(*, block_redirects: bool = False) -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_SafeRedirectHandler(block_all=block_redirects))
+def _build_http_opener(
+    *,
+    block_redirects: bool = False,
+    origin_host: str = "",
+    allow_t2: bool = False,
+    allowed_http_hosts: frozenset[str] = frozenset(),
+) -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(
+        _SafeRedirectHandler(
+            block_all=block_redirects,
+            origin_host=origin_host,
+            allow_t2=allow_t2,
+            allowed_http_hosts=allowed_http_hosts,
+        )
+    )
 
 
 def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
@@ -1642,7 +1715,8 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
     parsed = urllib.parse.urlsplit(raw_url)
     host = (parsed.hostname or "").lower()
     is_local = host in _LOCAL_HOSTS
-    allowed_hosts = {h.lower() for h in ctx.config.allowed_http_hosts}
+    has_url_creds = parsed.username is not None or parsed.password is not None
+    allowed_hosts = frozenset(h.lower() for h in ctx.config.allowed_http_hosts)
 
     body_raw = ctx.body
     has_secret_alias = bool(
@@ -1652,7 +1726,13 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
     safe_preview = f"{ctx.spec.op} {method} {host or '<host>'}"
 
     tier = RiskTier.T0
-    if not is_local or method != "GET" or has_secret_alias or body_raw is not None:
+    if (
+        not is_local
+        or method != "GET"
+        or has_secret_alias
+        or has_url_creds
+        or body_raw is not None
+    ):
         tier = _require_t2(
             ctx.spec,
             ctx.raw_args,
@@ -1687,14 +1767,18 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
             )
             resolved_pairs.extend(body_pairs)
 
-    redacted_argv = _redact_argv((ctx.spec.op, method, final_url), resolved_pairs)
+    redacted_argv = _redact_argv((ctx.spec.op, method, _redact_url_creds(final_url)), resolved_pairs)
     data = final_body.encode("utf-8") if final_body is not None else None
     req = urllib.request.Request(final_url, data=data, method=method)
-    opener = (
-        _build_http_opener(block_redirects=True)
-        if resolved_pairs
-        else _build_http_opener()
-    )
+    block_redirects = bool(resolved_pairs or has_url_creds)
+    if block_redirects:
+        opener = _build_http_opener(block_redirects=True)
+    else:
+        opener = _build_http_opener(
+            origin_host=host,
+            allow_t2=ctx.allow_t2,
+            allowed_http_hosts=allowed_hosts,
+        )
     try:
         with opener.open(req, timeout=ctx.timeout) as resp:
             status = getattr(resp, "status", 200)
