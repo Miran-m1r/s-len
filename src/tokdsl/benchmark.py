@@ -281,7 +281,10 @@ def _check_secret_leaks(
 ) -> tuple[int, list[str]]:
     issues: list[str] = []
 
-    for secret in _extract_env_secrets(env_raw):
+    env_secrets = _extract_env_secrets(env_raw)
+    if not env_secrets:
+        issues.append("env_missing_secret_fixture")
+    for secret in env_secrets:
         if secret in env_masked:
             issues.append("env_masked_leak")
 
@@ -302,6 +305,8 @@ def _check_secret_leaks(
         session_id="leak",
         compressor="raw",
     )
+    if wrap_out.splitlines() != [alias] * len(variants):
+        issues.append("wrap_probe_failed")
     for label, variant in variants:
         if variant in wrap_out:
             issues.append(f"wrap_leak:{label}")
@@ -501,6 +506,16 @@ def format_report(result: dict[str, Any]) -> str:
             f"gate={status}",
         ]
     )
+    if not result["passed"]:
+        failed_rt = [
+            name for name, ok in result.get("round_trip_checks", {}).items() if not ok
+        ]
+        if failed_rt:
+            lines.append(f"round_trip_failed={','.join(failed_rt)}")
+        if result.get("secret_leak_issues"):
+            lines.append(f"secret_leak_issues={','.join(result['secret_leak_issues'])}")
+        if result.get("t2_gate_issues"):
+            lines.append(f"t2_gate_issues={','.join(result['t2_gate_issues'])}")
     return "\n".join(lines)
 
 

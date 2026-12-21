@@ -160,9 +160,9 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         if args.json:
             bench_argv.append("--json")
         if args.fixtures is not None:
-            bench_argv.extend(["--fixtures", args.fixtures])
+            bench_argv.append(f"--fixtures={args.fixtures}")
         if args.mcp_prefix is not None:
-            bench_argv.extend(["--mcp-prefix", args.mcp_prefix])
+            bench_argv.append(f"--mcp-prefix={args.mcp_prefix}")
         rc = entry(bench_argv)
         return 0 if rc is None else int(rc)
     print("tokdsl.benchmark has no main() entry point", file=sys.stderr)

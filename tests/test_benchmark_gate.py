@@ -1,10 +1,12 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+from tokdsl import benchmark
 from tokdsl.benchmark import TURNS, format_report, main, run_benchmark
 
 
@@ -69,7 +71,9 @@ def test_benchmark_does_not_touch_real_user_home(tmp_path: Path, monkeypatch):
     assert not (fake_home / ".local" / "state" / "tokdsl").exists()
 
 
-def test_cli_bench_forwards_json_fixtures_and_mcp_prefix():
+def test_cli_bench_forwards_json_fixtures_and_mcp_prefix(tmp_path: Path):
+    alt_fixtures = tmp_path / "alt_fixtures"
+    shutil.copytree(Path("tests/fixtures"), alt_fixtures)
     env = {
         "PYTHONPATH": "src",
         "PATH": os.environ.get("PATH", ""),
@@ -83,7 +87,7 @@ def test_cli_bench_forwards_json_fixtures_and_mcp_prefix():
             "bench",
             "--json",
             "--fixtures",
-            "tests/fixtures",
+            str(alt_fixtures),
             "--mcp-prefix",
             "mcp__custom__",
         ],
@@ -103,4 +107,22 @@ def test_cli_bench_forwards_json_fixtures_and_mcp_prefix():
         curve = payload["net_savings_curve"][scorer_name]
         assert curve["uncached"]["5"] > 0
         assert curve["cached"]["3"] > 0
+
+
+def test_benchmark_gate_failure_path(monkeypatch, capsys):
+    monkeypatch.setattr(
+        benchmark,
+        "_check_secret_leaks",
+        lambda *_args, **_kwargs: (1, ["probe_failed"]),
+    )
+    res = run_benchmark(Path("tests/fixtures"), mcp_prefix="mcp__tokdsl__")
+    assert res["passed"] is False
+    report = format_report(res)
+    assert "gate=FAIL" in report
+    assert "probe_failed" in report
+    rc = main(["--json"])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is False
+    assert payload["secret_leak_issues"] == ["probe_failed"]
 
