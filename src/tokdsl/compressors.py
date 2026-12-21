@@ -420,16 +420,30 @@ def _compress_test(
             out.append(_fold_roots(line, roots))
             continue
 
+        if _JEST_SUMMARY_RE.match(line):
+            in_jest_failure = False
+            out.append(_fold_roots(line, roots))
+            continue
+
+        if _PYTEST_FAIL_SECTION_RE.match(line):
+            in_pytest_failure = True
+            out.append(_fold_roots(line, roots))
+            continue
+
+        if _CARGO_FAIL_SECTION_RE.match(line):
+            in_cargo_failure = True
+            out.append(_fold_roots(line, roots))
+            continue
+
+        if in_pytest_failure or in_cargo_failure:
+            out.append(_fold_roots(line, roots))
+            continue
+
         if _GO_SUMMARY_RE.match(line):
             in_jest_failure = False
             if go_buffer is not None:
                 out.extend(_fold_roots(item, roots) for item in go_buffer)
                 go_buffer = None
-            out.append(_fold_roots(line, roots))
-            continue
-
-        if _JEST_SUMMARY_RE.match(line):
-            in_jest_failure = False
             out.append(_fold_roots(line, roots))
             continue
 
@@ -452,22 +466,8 @@ def _compress_test(
                 continue
             continue
 
-        if _PYTEST_FAIL_SECTION_RE.match(line):
-            in_pytest_failure = True
-            out.append(_fold_roots(line, roots))
-            continue
-
-        if _CARGO_FAIL_SECTION_RE.match(line):
-            in_cargo_failure = True
-            out.append(_fold_roots(line, roots))
-            continue
-
         if _JEST_FAIL_RE.match(line):
             in_jest_failure = True
-            out.append(_fold_roots(line, roots))
-            continue
-
-        if in_pytest_failure or in_cargo_failure:
             out.append(_fold_roots(line, roots))
             continue
 

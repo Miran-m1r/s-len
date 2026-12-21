@@ -347,6 +347,21 @@ def test_compress_test_go_multipackage_drops_passing_after_failure(tmp_path: Pat
     assert "noisy pass log 2" in archived
 
 
+def test_compress_test_pytest_failure_preserves_embedded_go_lines_in_order():
+    raw = (
+        "=== FAILURES ===\n"
+        "___ test_go_compressor_output ___\n"
+        "=== RUN   TestX\n"
+        "--- PASS: TestX (0.00s)\n"
+        "PASS\n"
+        "FAIL\n"
+        "E   AssertionError: expected compressed output\n"
+        "=== 1 failed in 0.10s ===\n"
+    )
+    out = compress_output(raw, "test")
+    assert out == raw.rstrip("\n")
+
+
 def test_compress_traceback_folds_root_before_lib_detection(tmp_path: Path):
     s = SessionStore(tmp_path / "sess", "s_venv_root")
     tb = (
