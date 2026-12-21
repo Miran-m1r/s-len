@@ -1,0 +1,601 @@
+"""Central DSL execution engine connecting parser, session, vault, masker, macros, compressors, and audit."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+import tiktoken
+
+from tokdsl.audit import AuditLogger, _ensure_private_dir
+from tokdsl.compressors import compress_output
+from tokdsl.config import Config
+from tokdsl.macros import (
+    MacroSpec,
+    PolicyDeniedError,
+    execute_macro,
+    load_macros,
+    render_help,
+)
+from tokdsl.masker import Masker
+from tokdsl.parser import Directive, ParseError, expand_defs, parse_script
+from tokdsl.session import SessionStore
+from tokdsl.vault import UnknownAliasError, Vault, load_or_create_master_key
+
+_DEFAULT_MACROS_PATH = Path(__file__).resolve().parents[2] / "spec" / "macros.toml"
+_DEFAULT_WRAP_TIMEOUT = 30
+_SINK_DENIAL_MARKERS: tuple[str, ...] = (
+    "unmask",
+    "cross-sink",
+    "secret unmasking refused",
+    "sink not authorized",
+)
+_CHECK_UNKNOWN_ALIAS_MACRO_IDS: frozenset[str] = frozenset(
+    {
+        "os.clip_set",
+        "os.url_open",
+        "os.app_open",
+        "net.http",
+    }
+)
+
+
+def _is_sink_denial(reason: str) -> bool:
+    lowered = reason.lower()
+    return any(marker in lowered for marker in _SINK_DENIAL_MARKERS)
+
+
+def _combine_streams(stdout: str, stderr: str) -> str:
+    if stdout and stderr:
+        sep = "" if stdout.endswith("\n") else "\n"
+        return f"{stdout}{sep}{stderr}"
+    return stdout or stderr
+
+
+def _parse_pos_int(raw: str, label: str) -> int:
+    if not raw or not raw.isdigit():
+        raise ValueError(f"{label} must be a positive integer")
+    val = int(raw)
+    if val < 1:
+        raise ValueError(f"{label} must be >= 1")
+    return val
+
+
+def _join_outputs(outputs: list[str]) -> str:
+    if not outputs:
+        return ""
+    if len(outputs) == 1:
+        return outputs[0]
+    acc = outputs[0]
+    for part in outputs[1:]:
+        if not part:
+            continue
+        if not acc:
+            acc = part
+        elif acc.endswith("\n"):
+            acc += part
+        else:
+            acc += "\n" + part
+    return acc
+
+
+class Engine:
+    """Orchestrate parsing, session state, privacy masking, macro execution, compression, and auditing."""
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        macros_path: Path | None = None,
+        use_keychain: bool = True,
+        master_key: bytes | None = None,
+    ) -> None:
+        self.config = config
+        _ensure_private_dir(config.config_dir, "Config")
+        _ensure_private_dir(config.state_dir, "State")
+        if config.state_dir.is_symlink():
+            raise PermissionError(f"State directory must not be a symlink: {config.state_dir}")
+        os.chmod(config.state_dir, 0o700)
+
+        if master_key is not None:
+            key = master_key
+        else:
+            key = load_or_create_master_key(config.key_file, use_keychain=use_keychain)
+
+        self.vault = Vault(config.vault_path, key)
+        self.masker = Masker(self.vault, config)
+        resolved_macros_path = Path(macros_path) if macros_path is not None else _DEFAULT_MACROS_PATH
+        self.macros = load_macros(resolved_macros_path)
+        self.audit = AuditLogger(config.audit_path)
+        self._encoder = tiktoken.get_encoding("o200k_base")
+
+        SessionStore(
+            config.session_dir,
+            "default",
+            ttl_seconds=config.session_ttl_seconds,
+        ).prune_expired()
+
+    def _count_tokens(self, text: str) -> int:
+        if not text:
+            return 0
+        return len(self._encoder.encode(text, disallowed_special=()))
+
+    def _scrub_argv(self, argv: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(self.masker.scrub_output(part) for part in argv)
+
+    def _find_unknown_alias(self, texts: tuple[str, ...]) -> str | None:
+        for text in texts:
+            for tok in self.vault.find_aliases_in_text(text):
+                if not self.vault.has_alias(tok):
+                    return tok
+        return None
+
+    def _audit_entry(
+        self,
+        *,
+        session_id: str,
+        tool: str,
+        op: str,
+        redacted_argv: tuple[str, ...],
+        tier: str,
+        exit_code: int,
+        raw_text: str,
+        out_text: str,
+    ) -> None:
+        self.audit.log(
+            session_id=session_id,
+            tool=tool,
+            op=self.masker.scrub_output(op),
+            redacted_argv=self._scrub_argv(redacted_argv),
+            tier=tier,
+            exit_code=exit_code,
+            raw_tokens=self._count_tokens(raw_text),
+            compressed_tokens=self._count_tokens(out_text),
+        )
+
+    def _execute_meta(
+        self,
+        directive: Directive,
+        args: tuple[str, ...],
+        session: SessionStore,
+        *,
+        session_id: str,
+        tool_name: str,
+    ) -> str | None:
+        op = directive.op
+        if op == "def":
+            if directive.body is not None or len(args) != 2:
+                out = f"err bad_line:{directive.line_no} def requires <alias> <value>"
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op=op,
+                    redacted_argv=(),
+                    tier="T0",
+                    exit_code=2,
+                    raw_text=out,
+                    out_text=out,
+                )
+                return out
+            alias, value = args
+            if not alias:
+                out = f"err bad_line:{directive.line_no} empty def alias"
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op=op,
+                    redacted_argv=(),
+                    tier="T0",
+                    exit_code=2,
+                    raw_text=out,
+                    out_text=out,
+                )
+                return out
+            session.set_def(alias, value)
+            out = f"ok def {self.masker.scrub_output(alias)}"
+            self._audit_entry(
+                session_id=session_id,
+                tool=tool_name,
+                op=op,
+                redacted_argv=(alias, value),
+                tier="T0",
+                exit_code=0,
+                raw_text=out,
+                out_text=out,
+            )
+            return out
+
+        if op == "rst":
+            if directive.body is not None or args:
+                out = f"err bad_line:{directive.line_no} rst takes no arguments"
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op=op,
+                    redacted_argv=(),
+                    tier="T0",
+                    exit_code=2,
+                    raw_text=out,
+                    out_text=out,
+                )
+                return out
+            session.reset_defs()
+            out = "ok rst"
+            self._audit_entry(
+                session_id=session_id,
+                tool=tool_name,
+                op=op,
+                redacted_argv=(),
+                tier="T0",
+                exit_code=0,
+                raw_text=out,
+                out_text=out,
+            )
+            return out
+
+        if op == "sl":
+            if directive.body is not None or len(args) not in (1, 2, 3):
+                out = f"err bad_line:{directive.line_no} sl requires <id> [start] [end]"
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op=op,
+                    redacted_argv=(),
+                    tier="T0",
+                    exit_code=2,
+                    raw_text=out,
+                    out_text=out,
+                )
+                return out
+            slice_id = args[0]
+            try:
+                start = _parse_pos_int(args[1], "start") if len(args) >= 2 else 1
+                end = _parse_pos_int(args[2], "end") if len(args) == 3 else None
+                if end is not None and end < start:
+                    raise ValueError("end must be >= start")
+            except ValueError as exc:
+                out = f"err bad_line:{directive.line_no} {self.masker.scrub_output(str(exc))}"
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op=op,
+                    redacted_argv=args,
+                    tier="T0",
+                    exit_code=2,
+                    raw_text=out,
+                    out_text=out,
+                )
+                return out
+            content = session.get_slice(slice_id, start=start, end=end)
+            if content is None:
+                out = f"err bad_ref {self.masker.scrub_output(slice_id)}"
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op=op,
+                    redacted_argv=args,
+                    tier="T0",
+                    exit_code=1,
+                    raw_text=out,
+                    out_text=out,
+                )
+                return out
+            scrubbed = self.masker.scrub_output(content)
+            self._audit_entry(
+                session_id=session_id,
+                tool=tool_name,
+                op=op,
+                redacted_argv=args,
+                tier="T0",
+                exit_code=0,
+                raw_text=scrubbed,
+                out_text=scrubbed,
+            )
+            return scrubbed
+
+        if op == "h":
+            if directive.body is not None or len(args) > 1:
+                out = f"err bad_line:{directive.line_no} h accepts at most 1 domain"
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op=op,
+                    redacted_argv=(),
+                    tier="T0",
+                    exit_code=2,
+                    raw_text=out,
+                    out_text=out,
+                )
+                return out
+            topic = args[0] if args else None
+            out = self.masker.scrub_output(self.help(topic))
+            self._audit_entry(
+                session_id=session_id,
+                tool=tool_name,
+                op=op,
+                redacted_argv=args,
+                tier="T0",
+                exit_code=0,
+                raw_text=out,
+                out_text=out,
+            )
+            return out
+
+        return None
+
+    def _execute_macro_directive(
+        self,
+        spec: MacroSpec,
+        directive: Directive,
+        args: tuple[str, ...],
+        session: SessionStore,
+        *,
+        allow_t2: bool,
+        session_id: str,
+        tool_name: str,
+    ) -> str:
+        if spec.id in _CHECK_UNKNOWN_ALIAS_MACRO_IDS:
+            texts = (*args, directive.body) if directive.body is not None else args
+            unknown_alias = self._find_unknown_alias(texts)
+            if unknown_alias is not None:
+                out = f"err bad_ref {unknown_alias}"
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op=spec.op,
+                    redacted_argv=(spec.op, unknown_alias),
+                    tier=spec.risk_tier.value,
+                    exit_code=2,
+                    raw_text=out,
+                    out_text=out,
+                )
+                return out
+
+        try:
+            result = execute_macro(
+                spec,
+                args,
+                directive.body,
+                config=self.config,
+                vault=self.vault,
+                masker=self.masker,
+                allow_t2=allow_t2,
+            )
+        except PolicyDeniedError as exc:
+            kind = "sink_denied" if _is_sink_denial(exc.reason) else "need_t2"
+            preview = self.masker.scrub_output(exc.preview or spec.op)
+            out = f"err {kind} {preview}"
+            self._audit_entry(
+                session_id=session_id,
+                tool=tool_name,
+                op=spec.op,
+                redacted_argv=(preview,),
+                tier=exc.tier.value,
+                exit_code=126,
+                raw_text=out,
+                out_text=out,
+            )
+            return out
+        except UnknownAliasError as exc:
+            alias = self.masker.scrub_output(str(exc.args[0]) if exc.args else "")
+            out = f"err bad_ref {alias}"
+            self._audit_entry(
+                session_id=session_id,
+                tool=tool_name,
+                op=spec.op,
+                redacted_argv=(spec.op,),
+                tier=spec.risk_tier.value,
+                exit_code=2,
+                raw_text=out,
+                out_text=out,
+            )
+            return out
+        except ValueError as exc:
+            msg = self.masker.scrub_output(str(exc))
+            out = f"err bad_line:{directive.line_no} {msg}"
+            self._audit_entry(
+                session_id=session_id,
+                tool=tool_name,
+                op=spec.op,
+                redacted_argv=(spec.op,),
+                tier=spec.risk_tier.value,
+                exit_code=2,
+                raw_text=out,
+                out_text=out,
+            )
+            return out
+
+        scrubbed_stdout = self.masker.scrub_output(result.stdout)
+        scrubbed_stderr = self.masker.scrub_output(result.stderr)
+        raw_combined = _combine_streams(scrubbed_stdout, scrubbed_stderr)
+        if result.compressor == "raw" and not result.ok and not scrubbed_stdout and scrubbed_stderr:
+            compressed = f"err {result.exit_code} {scrubbed_stderr.strip()}"
+        else:
+            compressed = compress_output(
+                raw_combined,
+                result.compressor,
+                session=session,
+                trusted_roots=self.config.trusted_roots,
+                exit_code=result.exit_code,
+            )
+            if not result.ok and not compressed:
+                compressed = f"err {result.exit_code}"
+
+        self._audit_entry(
+            session_id=session_id,
+            tool=tool_name,
+            op=spec.op,
+            redacted_argv=result.redacted_argv,
+            tier=result.tier.value,
+            exit_code=result.exit_code,
+            raw_text=raw_combined,
+            out_text=compressed,
+        )
+        return compressed
+
+    def execute(
+        self,
+        script: str,
+        *,
+        allow_t2: bool = False,
+        session_id: str = "default",
+    ) -> str:
+        """Parse and execute a multi-line DSL script against a persistent session."""
+        tool_name = "x2" if allow_t2 else "x"
+        session = SessionStore(
+            self.config.session_dir,
+            session_id,
+            ttl_seconds=self.config.session_ttl_seconds,
+        )
+        # Always pass session=None so intra-script def/rst take effect immediately
+        # and each directive expands exactly once against live session defs.
+        items = parse_script(script, session=None)
+        outputs: list[str] = []
+
+        for item in items:
+            if isinstance(item, ParseError):
+                msg = self.masker.scrub_output(item.message)
+                out = f"err bad_line:{item.line_no} {msg}"
+                outputs.append(out)
+                raw_safe = self.masker.scrub_output(item.raw)
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op="parse",
+                    redacted_argv=(),
+                    tier="T0",
+                    exit_code=2,
+                    raw_text=raw_safe,
+                    out_text=out,
+                )
+                continue
+
+            defs = session.list_defs()
+            if item.op == "def":
+                expanded_args = (
+                    (item.args[0], *expand_defs(item.args[1:], defs)) if item.args else ()
+                )
+            else:
+                expanded_args = expand_defs(item.args, defs)
+
+            meta_out = self._execute_meta(
+                item,
+                expanded_args,
+                session,
+                session_id=session_id,
+                tool_name=tool_name,
+            )
+            if meta_out is not None:
+                outputs.append(meta_out)
+                continue
+
+            spec = self.macros.get(item.op)
+            if spec is None:
+                safe_op = self.masker.scrub_output(item.op)
+                out = f"err bad_op {safe_op}"
+                outputs.append(out)
+                self._audit_entry(
+                    session_id=session_id,
+                    tool=tool_name,
+                    op=safe_op,
+                    redacted_argv=(),
+                    tier="T0",
+                    exit_code=2,
+                    raw_text="",
+                    out_text=out,
+                )
+                continue
+
+            outputs.append(
+                self._execute_macro_directive(
+                    spec,
+                    item,
+                    expanded_args,
+                    session,
+                    allow_t2=allow_t2,
+                    session_id=session_id,
+                    tool_name=tool_name,
+                )
+            )
+
+        return _join_outputs(outputs)
+
+    def help(self, topic: str | None = None) -> str:
+        """Render macro help index or signatures for a specific domain."""
+        return render_help(self.macros, topic)
+
+    def wrap_command(
+        self,
+        argv: list[str],
+        *,
+        session_id: str = "default",
+        compressor: str = "dedup",
+    ) -> str:
+        """Execute a local CLI command with shell=False, scrubbing, compression, and auditing."""
+        if not argv or not all(isinstance(part, str) for part in argv):
+            raise ValueError("argv must be a non-empty list of strings")
+        if any("\x00" in part for part in argv):
+            raise ValueError("argv must not contain null bytes")
+
+        session = SessionStore(
+            self.config.session_dir,
+            session_id,
+            ttl_seconds=self.config.session_ttl_seconds,
+        )
+        cwd = self.config.trusted_roots[0] if self.config.trusted_roots else None
+        try:
+            proc = subprocess.run(
+                list(argv),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                cwd=str(cwd) if cwd is not None else None,
+                timeout=_DEFAULT_WRAP_TIMEOUT,
+            )
+            exit_code = proc.returncode
+            stdout = proc.stdout
+            stderr = proc.stderr
+        except FileNotFoundError:
+            exit_code = 127
+            stdout = ""
+            stderr = f"command not found: {argv[0]}"
+        except subprocess.TimeoutExpired:
+            exit_code = 124
+            stdout = ""
+            stderr = f"command timed out after {_DEFAULT_WRAP_TIMEOUT}s"
+        except OSError as exc:
+            exit_code = 126
+            stdout = ""
+            stderr = str(exc.strerror or exc)
+
+        scrubbed_stdout = self.masker.scrub_output(stdout)
+        scrubbed_stderr = self.masker.scrub_output(stderr)
+        raw_combined = _combine_streams(scrubbed_stdout, scrubbed_stderr)
+        compressed = compress_output(
+            raw_combined,
+            compressor,
+            session=session,
+            trusted_roots=self.config.trusted_roots,
+            exit_code=exit_code,
+        )
+        if exit_code != 0 and not compressed:
+            compressed = f"err {exit_code}"
+
+        self._audit_entry(
+            session_id=session_id,
+            tool="wrap",
+            op="wrap",
+            redacted_argv=tuple(argv),
+            tier="T1",
+            exit_code=exit_code,
+            raw_text=raw_combined,
+            out_text=compressed,
+        )
+        return compressed
+
+    def mask_stdin(self, text: str, *, source_path: Path | None = None) -> str:
+        """Mask secrets in raw stdin text using the configured vault and masker."""
+        return self.masker.mask_text(text, source_path=source_path)
