@@ -1,0 +1,18 @@
+Traceback (most recent call last):
+  File "/Users/dev/orders-api/.venv/lib/python3.12/site-packages/uvicorn/protocols/http/httptools_impl.py", line 409, in run_asgi
+    result = await app(self.scope, self.receive, self.send)
+  File "/Users/dev/orders-api/.venv/lib/python3.12/site-packages/starlette/middleware/base.py", line 189, in __call__
+    response = await self.dispatch_func(request, call_next)
+  File "/Users/dev/orders-api/.venv/lib/python3.12/site-packages/fastapi/routing.py", line 301, in app
+    raw_response = await endpoint_function(**values)
+  File "/Users/dev/orders-api/.venv/lib/python3.12/site-packages/anyio/_backends/_asyncio.py", line 2461, in run
+    return await self._runner.run(callback, call_next)
+  File "src/api/orders.py", line 84, in create_order
+    receipt = await billing.charge_customer(order_id, payload["amount_cents"])
+  File "src/services/billing.py", line 142, in charge_customer
+    response = await self._client.post("/v1/charges", json=body)
+  File "/Users/dev/orders-api/.venv/lib/python3.12/site-packages/httpx/_client.py", line 1859, in request
+    return await self._send_handling_handling_auth(request, follow_redirects=follow_redirects)
+  File "/Users/dev/orders-api/.venv/lib/python3.12/site-packages/httpx/_transports/default.py", line 240, in decode_response
+    return json_loads(body["error"])
+KeyError: 'error'

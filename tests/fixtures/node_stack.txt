@@ -1,0 +1,11 @@
+TypeError: Cannot read properties of undefined (reading 'currency')
+    at formatCharge (src/lib/payments.ts:88:27)
+    at handleCheckout (src/routes/checkout.ts:143:19)
+    at Layer.handle [as handle_request] (/Users/dev/shop-web/node_modules/express/lib/router/layer.js:95:5)
+    at next (/Users/dev/shop-web/node_modules/express/lib/router/route.js:149:13)
+    at Route.dispatch (/Users/dev/shop-web/node_modules/express/lib/router/route.js:119:3)
+    at Layer.handle [as handle_request] (/Users/dev/shop-web/node_modules/express/lib/router/layer.js:95:5)
+    at /Users/dev/shop-web/node_modules/express/lib/router/index.js:284:15
+    at Function.process_params (/Users/dev/shop-web/node_modules/express/lib/router/index.js:346:12)
+    at next (/Users/dev/shop-web/node_modules/express/lib/router/index.js:280:10)
+    at expressInit (/Users/dev/shop-web/node_modules/express/lib/middleware/query.js:45:5)

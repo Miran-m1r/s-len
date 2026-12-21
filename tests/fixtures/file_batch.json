@@ -1,0 +1,38 @@
+[
+  {
+    "id": "call_read_01",
+    "type": "function",
+    "function": {
+      "name": "read_file",
+      "arguments": {
+        "Path": "src/auth/tokens.py",
+        "StartLine": 1,
+        "EndLine": 80
+      }
+    }
+  },
+  {
+    "id": "call_read_02",
+    "type": "function",
+    "function": {
+      "name": "read_file",
+      "arguments": {
+        "Path": "src/config/settings.py",
+        "StartLine": 1,
+        "EndLine": 60
+      }
+    }
+  },
+  {
+    "id": "call_read_03",
+    "type": "function",
+    "function": {
+      "name": "read_file",
+      "arguments": {
+        "Path": "tests/test_tokens.py",
+        "StartLine": 1,
+        "EndLine": 120
+      }
+    }
+  }
+]

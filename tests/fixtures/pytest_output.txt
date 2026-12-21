@@ -1,0 +1,73 @@
+[1m============================= test session starts ==============================[0m
+platform darwin -- Python 3.12.4, pytest-7.4.4, pluggy-1.5.0 -- /Users/dev/orders-api/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /Users/dev/orders-api
+configfile: pyproject.toml
+plugins: anyio-4.4.0
+collected 42 items
+
+tests/test_auth.py::test_valid_token_case_01 [32mPASSED[0m [  2%]
+tests/test_auth.py::test_valid_token_case_02 [32mPASSED[0m [  4%]
+tests/test_auth.py::test_valid_token_case_03 [32mPASSED[0m [  7%]
+tests/test_auth.py::test_valid_token_case_04 [32mPASSED[0m [  9%]
+tests/test_auth.py::test_valid_token_case_05 [32mPASSED[0m [ 11%]
+tests/test_auth.py::test_valid_token_case_06 [32mPASSED[0m [ 14%]
+tests/test_auth.py::test_valid_token_case_07 [32mPASSED[0m [ 16%]
+tests/test_auth.py::test_valid_token_case_08 [32mPASSED[0m [ 19%]
+tests/test_auth.py::test_valid_token_case_09 [32mPASSED[0m [ 21%]
+tests/test_auth.py::test_valid_token_case_10 [32mPASSED[0m [ 23%]
+tests/test_auth.py::test_valid_token_case_11 [32mPASSED[0m [ 26%]
+tests/test_auth.py::test_valid_token_case_12 [32mPASSED[0m [ 28%]
+tests/test_auth.py::test_valid_token_case_13 [32mPASSED[0m [ 30%]
+tests/test_auth.py::test_valid_token_case_14 [32mPASSED[0m [ 33%]
+tests/test_auth.py::test_clock_skew_expiry [31mFAILED[0m [ 35%]
+tests/test_orders.py::test_order_flow_01 [32mPASSED[0m [ 38%]
+tests/test_orders.py::test_order_flow_02 [32mPASSED[0m [ 40%]
+tests/test_orders.py::test_order_flow_03 [32mPASSED[0m [ 42%]
+tests/test_orders.py::test_order_flow_04 [32mPASSED[0m [ 45%]
+tests/test_orders.py::test_order_flow_05 [32mPASSED[0m [ 47%]
+tests/test_orders.py::test_order_flow_06 [32mPASSED[0m [ 50%]
+tests/test_orders.py::test_order_flow_07 [32mPASSED[0m [ 52%]
+tests/test_orders.py::test_order_flow_08 [32mPASSED[0m [ 54%]
+tests/test_orders.py::test_order_flow_09 [32mPASSED[0m [ 57%]
+tests/test_orders.py::test_order_flow_10 [32mPASSED[0m [ 59%]
+tests/test_orders.py::test_order_flow_11 [32mPASSED[0m [ 61%]
+tests/test_orders.py::test_order_flow_12 [32mPASSED[0m [ 64%]
+tests/test_orders.py::test_order_flow_13 [32mPASSED[0m [ 66%]
+tests/test_orders.py::test_order_flow_14 [32mPASSED[0m [ 69%]
+tests/test_orders.py::test_refund_idempotency [31mFAILED[0m [ 71%]
+tests/test_billing.py::test_invoice_calc_01 [32mPASSED[0m [ 73%]
+tests/test_billing.py::test_invoice_calc_02 [32mPASSED[0m [ 76%]
+tests/test_billing.py::test_invoice_calc_03 [32mPASSED[0m [ 78%]
+tests/test_billing.py::test_invoice_calc_04 [32mPASSED[0m [ 80%]
+tests/test_billing.py::test_invoice_calc_05 [32mPASSED[0m [ 83%]
+tests/test_billing.py::test_invoice_calc_06 [32mPASSED[0m [ 85%]
+tests/test_billing.py::test_invoice_calc_07 [32mPASSED[0m [ 88%]
+tests/test_billing.py::test_invoice_calc_08 [32mPASSED[0m [ 90%]
+tests/test_billing.py::test_invoice_calc_09 [32mPASSED[0m [ 92%]
+tests/test_billing.py::test_invoice_calc_10 [32mPASSED[0m [ 95%]
+tests/test_billing.py::test_invoice_calc_11 [32mPASSED[0m [ 97%]
+tests/test_billing.py::test_invoice_calc_12 [32mPASSED[0m [100%]
+
+=================================== FAILURES ===================================
+[31m[1m___________________________ test_clock_skew_expiry _____________________________[0m
+
+    def test_clock_skew_expiry():
+        claims = make_claims(offset_seconds=0)
+>       assert is_expired(claims, now=now + timedelta(seconds=15)) is False
+[31mE       AssertionError: assert True is False[0m
+
+tests/test_auth.py:47: AssertionError
+[31m[1m___________________________ test_refund_idempotency ____________________________[0m
+
+    def test_refund_idempotency():
+        first = refund_order('ord_101', key='idem-1')
+        second = refund_order('ord_101', key='idem-1')
+>       assert first.refund_id == second.refund_id
+[31mE       AssertionError: assert 'ref_a1' == 'ref_b2'[0m
+
+tests/test_orders.py:92: AssertionError
+=========================== short test summary info ============================
+[31mFAILED[0m tests/test_auth.py::test_clock_skew_expiry - AssertionError: assert True is False
+[31mFAILED[0m tests/test_orders.py::test_refund_idempotency - AssertionError: assert 'ref_a1' == 'ref_b2'
+[31m========================= 2 failed, 40 passed in 1.84s =========================[0m

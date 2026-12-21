@@ -1,0 +1,81 @@
+diff --git a/src/auth/tokens.py b/src/auth/tokens.py
+index 4b9c21f..9d2e7a1 100644
+--- a/src/auth/tokens.py
++++ b/src/auth/tokens.py
+@@ -12,18 +12,24 @@ from dataclasses import dataclass
+ from datetime import datetime, timedelta, timezone
+ 
+ DEFAULT_TTL_SECONDS = 3600
++CLOCK_SKEW_SECONDS = 30
+ MAX_REFRESH_AGE_DAYS = 14
+ 
+ 
+ @dataclass(frozen=True)
+ class TokenClaims:
+     subject: str
+     scope: str
+     issued_at: datetime
+     expires_at: datetime
++    token_id: str | None = None
+ 
+ 
+ def is_expired(claims: TokenClaims, now: datetime | None = None) -> bool:
+     current = now or datetime.now(timezone.utc)
+-    return current >= claims.expires_at
++    if current.tzinfo is None:
++        current = current.replace(tzinfo=timezone.utc)
++    skew = timedelta(seconds=CLOCK_SKEW_SECONDS)
++    return current >= (claims.expires_at + skew)
+ 
+ 
+ def issue_claims(subject: str, scope: str, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> TokenClaims:
+@@ -31,6 +37,8 @@ def issue_claims(subject: str, scope: str, ttl_seconds: int = DEFAULT_TTL_SECOND
+     if ttl_seconds <= 0:
+         raise ValueError("ttl_seconds must be positive")
+     now = datetime.now(timezone.utc)
+     expires = now + timedelta(seconds=ttl_seconds)
++    if expires > now + timedelta(days=MAX_REFRESH_AGE_DAYS):
++        raise ValueError("ttl_seconds exceeds maximum refresh window")
+     return TokenClaims(subject=subject, scope=scope, issued_at=now, expires_at=expires)
+ 
+diff --git a/tests/test_tokens.py b/tests/test_tokens.py
+index 81f0d3c..2a7b55e 100644
+--- a/tests/test_tokens.py
++++ b/tests/test_tokens.py
+@@ -4,19 +4,35 @@ from datetime import datetime, timedelta, timezone
+ import pytest
+ 
+-from src.auth.tokens import TokenClaims, is_expired, issue_claims
++from src.auth.tokens import CLOCK_SKEW_SECONDS, TokenClaims, is_expired, issue_claims
+ 
+ 
+ def test_issue_claims_sets_expiry():
+     claims = issue_claims("alice", "read", ttl_seconds=60)
+     assert claims.subject == "alice"
+     assert claims.scope == "read"
+     assert claims.expires_at > claims.issued_at
+ 
+ 
+ def test_is_expired_false_before_deadline():
+     now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+     claims = TokenClaims("alice", "read", now, now + timedelta(minutes=5))
+     assert is_expired(claims, now=now) is False
+ 
+ 
++def test_is_expired_allows_clock_skew_window():
++    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
++    claims = TokenClaims("alice", "read", now - timedelta(minutes=5), now)
++    assert is_expired(claims, now=now + timedelta(seconds=CLOCK_SKEW_SECONDS - 1)) is False
++    assert is_expired(claims, now=now + timedelta(seconds=CLOCK_SKEW_SECONDS)) is True
++
++
++def test_is_expired_normalizes_naive_datetime():
++    now_utc = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
++    claims = TokenClaims("alice", "read", now_utc - timedelta(minutes=5), now_utc)
++    naive_after = datetime(2026, 1, 1, 12, 1, 0)
++    assert is_expired(claims, now=naive_after) is True
++
++
+ def test_issue_claims_rejects_non_positive_ttl():
+     with pytest.raises(ValueError):
+         issue_claims("alice", "read", ttl_seconds=0)

@@ -1,0 +1,35 @@
+[2m$ jest --ci --colors[0m
+[32mPASS[0m src/components/Button.test.tsx
+[32mPASS[0m src/components/Modal.test.tsx
+[32mPASS[0m src/components/Table.test.tsx
+[32mPASS[0m src/components/Toast.test.tsx
+[32mPASS[0m src/hooks/useAuth.test.ts
+[32mPASS[0m src/hooks/useCart.test.ts
+[32mPASS[0m src/hooks/useDebounce.test.ts
+[32mPASS[0m src/lib/currency.test.ts
+[32mPASS[0m src/lib/dates.test.ts
+[32mPASS[0m src/lib/storage.test.ts
+[32mPASS[0m src/lib/validators.test.ts
+[32mPASS[0m src/routes/health.test.ts
+[32mPASS[0m src/routes/orders.test.ts
+[32mPASS[0m src/routes/users.test.ts
+[31mFAIL[0m src/routes/checkout.test.ts
+  [31m● checkout route › rejects expired coupon code[0m
+
+    expect(received).toBe(expected)
+
+    Expected: 422
+    Received: 200
+
+      38 |   const res = await request(app).post('/checkout').send({ coupon: 'OLD20' });
+    > 39 |   expect(res.status).toBe(422);
+         |                      ^
+      40 | });
+
+      at Object.<anonymous> (src/routes/checkout.test.ts:39:22)
+
+[1mTest Suites:[0m [31m1 failed[0m, [32m14 passed[0m, 15 total
+[1mTests:      [0m [31m1 failed[0m, [32m63 passed[0m, 64 total
+[1mSnapshots:  [0m 0 total
+[1mTime:       [0m 4.217 s
+Ran all test suites.

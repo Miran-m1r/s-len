@@ -378,14 +378,16 @@ def test_cli_subcommands(tmp_path: Path):
     assert len(lines) == 2
     assert lines[-1]["tool"] == "wrap"
 
-    # bench fails cleanly with message when tokdsl.benchmark is absent
+    # bench runs offline benchmark suite and reports gate metrics
     p = subprocess.run(
         [sys.executable, "-m", "tokdsl.cli", "bench"],
         text=True, capture_output=True, env=env, timeout=15,
     )
-    if not Path("src/tokdsl/benchmark.py").exists():
-        assert p.returncode != 0
-        assert "benchmark" in p.stderr.lower()
+    assert p.returncode == 0
+    assert "o200k_base" in p.stdout
+    assert "round_trip_fidelity=1.0" in p.stdout
+    assert "secret_leaks=0" in p.stdout
+    assert "t2_via_x_allowed=0" in p.stdout
 
 
 def test_cli_mask_source_and_validation_edges(tmp_path: Path):
