@@ -1,0 +1,281 @@
+"""Locked disk-backed SQLite session store for defs and inspectable slices."""
+
+from __future__ import annotations
+
+import errno
+import fcntl
+import os
+import re
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _index_to_slice_id(index: int) -> str:
+    """Convert a 0-based integer index to a bijective base-26 lowercase ID."""
+    if index < 0:
+        raise ValueError("slice index must be non-negative")
+    chars: list[str] = []
+    n = index
+    while True:
+        n, rem = divmod(n, 26)
+        chars.append(chr(ord("a") + rem))
+        if n == 0:
+            break
+        n -= 1
+    return "".join(reversed(chars))
+
+
+def _ensure_private_file(path: Path, label: str) -> None:
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"{label} must not be a symlink: {path}") from exc
+        raise
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+class SessionStore:
+    """Persistent per-session store for alias bindings and omitted-line slices."""
+
+    def __init__(self, session_dir: Path, session_id: str, ttl_seconds: int = 86400) -> None:
+        if not isinstance(session_id, str) or _SESSION_ID_RE.fullmatch(session_id) is None:
+            raise ValueError(f"Invalid session_id: {session_id!r}")
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be a positive integer")
+
+        raw_dir = Path(session_dir).expanduser()
+        if raw_dir.is_symlink():
+            raise ValueError(f"session_dir must not be a symlink: {raw_dir}")
+        raw_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(raw_dir, 0o700)
+
+        self.session_dir = raw_dir.resolve()
+        self.session_id = session_id
+        self.ttl_seconds = ttl_seconds
+        self.db_path = self.session_dir / f"{session_id}.sqlite"
+        self.lock_path = self.session_dir / f"{session_id}.lock"
+
+        if self.db_path.is_symlink():
+            raise ValueError(f"session DB must not be a symlink: {self.db_path}")
+        if self.lock_path.is_symlink():
+            raise ValueError(f"session lock file must not be a symlink: {self.lock_path}")
+
+        with self._locked():
+            self._init_db()
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        try:
+            fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ValueError(f"session lock file must not be a symlink: {self.lock_path}") from exc
+            raise
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _chmod_sidecars(self) -> None:
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{self.db_path}{suffix}")
+            try:
+                if not sidecar.is_symlink():
+                    os.chmod(sidecar, 0o600)
+            except FileNotFoundError:
+                continue
+
+    def _connect(self) -> sqlite3.Connection:
+        _ensure_private_file(self.db_path, "session DB")
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        with self._locked():
+            conn = self._connect()
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
+                self._chmod_sidecars()
+
+    def _init_db(self) -> None:
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS defs (
+                        alias TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS slices (
+                        seq INTEGER PRIMARY KEY,
+                        slice_id TEXT UNIQUE NOT NULL,
+                        content TEXT NOT NULL
+                    )
+                    """
+                )
+        finally:
+            conn.close()
+            self._chmod_sidecars()
+
+    def set_def(self, alias: str, value: str) -> None:
+        if not alias:
+            raise ValueError("alias must be non-empty")
+        with self._db() as conn:
+            conn.execute(
+                """
+                INSERT INTO defs (alias, value)
+                VALUES (?, ?)
+                ON CONFLICT(alias) DO UPDATE SET value = excluded.value
+                """,
+                (alias, value),
+            )
+
+    def get_def(self, alias: str) -> str | None:
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT value FROM defs WHERE alias = ?",
+                (alias,),
+            ).fetchone()
+            return row[0] if row is not None else None
+
+    def list_defs(self) -> dict[str, str]:
+        with self._db() as conn:
+            rows = conn.execute(
+                "SELECT alias, value FROM defs ORDER BY alias"
+            ).fetchall()
+            return {row[0]: row[1] for row in rows}
+
+    def reset_defs(self) -> None:
+        with self._db() as conn:
+            conn.execute("DELETE FROM defs")
+
+    def save_slice(self, content: str) -> str:
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), -1) + 1 FROM slices"
+            ).fetchone()
+            next_idx = int(row[0])
+            slice_id = _index_to_slice_id(next_idx)
+            conn.execute(
+                "INSERT INTO slices (seq, slice_id, content) VALUES (?, ?, ?)",
+                (next_idx, slice_id, content),
+            )
+            return slice_id
+
+    def get_slice(
+        self,
+        slice_id: str,
+        start: int = 1,
+        end: int | None = None,
+    ) -> str | None:
+        if start < 1:
+            raise ValueError("start must be >= 1")
+        if end is not None and end < start:
+            raise ValueError("end must be >= start")
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT content FROM slices WHERE slice_id = ?",
+                (slice_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        lines = row[0].splitlines()
+        return "\n".join(lines[start - 1 : end])
+
+    @staticmethod
+    def _latest_mtime(db_path: Path) -> float:
+        latest = db_path.lstat().st_mtime
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            if not wal_path.is_symlink():
+                latest = max(latest, wal_path.lstat().st_mtime)
+        except FileNotFoundError:
+            pass
+        return latest
+
+    def prune_expired(self) -> int:
+        cutoff = time.time() - self.ttl_seconds
+        removed = 0
+        for entry in list(self.session_dir.glob("*.sqlite")):
+            if entry.name == self.db_path.name:
+                continue
+            try:
+                if self._latest_mtime(entry) >= cutoff:
+                    continue
+            except FileNotFoundError:
+                continue
+
+            stem = entry.name.removesuffix(".sqlite")
+            lock_path = self.session_dir / f"{stem}.lock"
+            if lock_path.exists() and not lock_path.is_symlink():
+                try:
+                    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+                except OSError:
+                    continue
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    try:
+                        if self._latest_mtime(entry) >= cutoff:
+                            continue
+                    except FileNotFoundError:
+                        continue
+                    if self._unlink_session_files(entry, lock_path):
+                        removed += 1
+                finally:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(fd)
+            else:
+                if self._unlink_session_files(entry, None):
+                    removed += 1
+        return removed
+
+    @staticmethod
+    def _unlink_session_files(db_path: Path, lock_path: Path | None) -> bool:
+        removed_db = False
+        try:
+            db_path.unlink()
+            removed_db = True
+        except FileNotFoundError:
+            pass
+        for suffix in ("-wal", "-shm"):
+            try:
+                Path(f"{db_path}{suffix}").unlink()
+            except FileNotFoundError:
+                pass
+        if lock_path is not None:
+            try:
+                lock_path.unlink()
+            except FileNotFoundError:
+                pass
+        return removed_db

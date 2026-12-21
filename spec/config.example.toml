@@ -1,0 +1,24 @@
+# Example tokdsl user configuration (~/.config/tokdsl/config.toml)
+# Set file mode to 0600 and directory mode to 0700.
+
+# Explicitly trusted workspace roots. tokdsl never trusts cwd implicitly.
+trusted_roots = []
+
+# .env masking policy.
+strict_all_env_values = false
+always_mask_keys = []
+never_mask_keys = []
+
+# Optional internal identifiers to mask deterministically in outbound text.
+internal_identifiers = []
+
+# Allowlists for macro execution.
+allowed_apps = []
+allowed_http_hosts = []
+safe_raw_cmds = ["echo", "pwd", "which", "uname", "date", "wc"]
+
+# Static T2 macro allowlist (only used when explicitly opted in).
+static_t2_allowlist = []
+
+# Disk-backed session TTL in seconds (default: 24 hours).
+session_ttl_seconds = 86400
