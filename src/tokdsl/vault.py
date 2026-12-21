@@ -233,11 +233,7 @@ def _write_key_file_atomic(resolved_path: Path, candidate: bytes) -> bytes | Non
                 pass
 
 
-def _load_or_create_key_file(key_file: Path) -> bytes:
-    raw_path = Path(key_file).expanduser()
-    _ensure_private_parent(raw_path.parent, "Key file")
-    resolved_path = raw_path.parent.resolve() / raw_path.name
-
+def _load_or_create_key_file_locked(resolved_path: Path) -> bytes:
     for _ in range(_OPEN_MAX_RETRIES):
         existing = _read_existing_key_file(resolved_path)
         if existing is not None:
@@ -248,42 +244,14 @@ def _load_or_create_key_file(key_file: Path) -> bytes:
     raise RuntimeError(f"Failed to load or create key file cleanly: {resolved_path}")
 
 
-def _try_keychain(service: str, key_file: Path) -> bytes | None:
+def _read_keychain_key(service: str) -> bytes | None:
     try:
         stored = keyring.get_password(service, _KEYRING_ACCOUNT)
     except keyring.errors.KeyringError:
         return None
-    if stored is not None:
-        return _decode_keychain_key(stored, service)
-
-    raw_path = Path(key_file).expanduser()
-    _ensure_private_parent(raw_path.parent, "Key file")
-    resolved_path = raw_path.parent.resolve() / raw_path.name
-
-    with _lock_key_file(resolved_path):
-        try:
-            stored = keyring.get_password(service, _KEYRING_ACCOUNT)
-        except keyring.errors.KeyringError:
-            return None
-        if stored is not None:
-            return _decode_keychain_key(stored, service)
-
-        existing = _read_existing_key_file(resolved_path)
-        if existing is not None:
-            encoded = base64.b64encode(existing).decode("ascii")
-            try:
-                keyring.set_password(service, _KEYRING_ACCOUNT, encoded)
-            except keyring.errors.KeyringError:
-                pass
-            return existing
-
-        candidate = secrets.token_bytes(_KEY_LEN)
-        encoded = base64.b64encode(candidate).decode("ascii")
-        try:
-            keyring.set_password(service, _KEYRING_ACCOUNT, encoded)
-        except keyring.errors.KeyringError:
-            return None
-        return candidate
+    if stored is None:
+        return None
+    return _decode_keychain_key(stored, service)
 
 
 def load_or_create_master_key(
@@ -294,10 +262,49 @@ def load_or_create_master_key(
 ) -> bytes:
     """Load or create the 256-bit master key via Keychain or a 0600 key file."""
     if use_keychain:
-        keychain_key = _try_keychain(service, key_file)
+        keychain_key = _read_keychain_key(service)
         if keychain_key is not None:
             return keychain_key
-    return _load_or_create_key_file(key_file)
+
+    raw_path = Path(key_file).expanduser()
+    _ensure_private_parent(raw_path.parent, "Key file")
+    resolved_path = raw_path.parent.resolve() / raw_path.name
+
+    if not use_keychain:
+        existing = _read_existing_key_file(resolved_path)
+        if existing is not None:
+            return existing
+
+    # Hold the key lock across the entire check-Keychain -> check-key_file ->
+    # migrate-or-generate-and-write-fallback path so KeyringError never drops
+    # the lock before the fallback key file is published.
+    with _lock_key_file(resolved_path):
+        if use_keychain:
+            try:
+                stored = keyring.get_password(service, _KEYRING_ACCOUNT)
+            except keyring.errors.KeyringError:
+                return _load_or_create_key_file_locked(resolved_path)
+            if stored is not None:
+                return _decode_keychain_key(stored, service)
+
+            existing = _read_existing_key_file(resolved_path)
+            if existing is not None:
+                encoded = base64.b64encode(existing).decode("ascii")
+                try:
+                    keyring.set_password(service, _KEYRING_ACCOUNT, encoded)
+                except keyring.errors.KeyringError:
+                    pass
+                return existing
+
+            candidate = secrets.token_bytes(_KEY_LEN)
+            encoded = base64.b64encode(candidate).decode("ascii")
+            try:
+                keyring.set_password(service, _KEYRING_ACCOUNT, encoded)
+            except keyring.errors.KeyringError:
+                return _load_or_create_key_file_locked(resolved_path)
+            return candidate
+
+        return _load_or_create_key_file_locked(resolved_path)
 
 
 def _ensure_private_vault_file(path: Path) -> None:

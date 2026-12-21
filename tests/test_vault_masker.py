@@ -404,3 +404,63 @@ def test_vault_value_hmac_mismatch_rejected(tmp_path: Path):
 
     with pytest.raises(ValueError):
         v.mask_value("alpha-secret", "secret", origin_path="/repo/.env")
+
+
+def test_keyring_error_fallback_holds_lock_across_concurrent_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    kf = tmp_path / "cross.key"
+    store: dict[tuple[str, str], str] = {}
+    store_lock = threading.Lock()
+    entered_failing_set = threading.Event()
+    caller2_started = threading.Event()
+    set_attempts = 0
+    caller1_key: list[bytes] = []
+    caller2_key: list[bytes] = []
+
+    def fake_get(service: str, account: str) -> str | None:
+        with store_lock:
+            return store.get((service, account))
+
+    def flaky_set(service: str, account: str, value: str) -> None:
+        nonlocal set_attempts
+        with store_lock:
+            set_attempts += 1
+            attempt = set_attempts
+        if attempt == 1:
+            entered_failing_set.set()
+            caller2_started.wait(timeout=2.0)
+            # Keep the lock held briefly after caller 2 invokes load_or_create_master_key
+            # so caller 2 is queued on the lock before the first set_password raises.
+            time.sleep(0.05)
+            raise keyring.errors.KeyringError("keychain write denied")
+        with store_lock:
+            store[(service, account)] = value
+
+    monkeypatch.setattr(keyring, "get_password", fake_get)
+    monkeypatch.setattr(keyring, "set_password", flaky_set)
+
+    def run_caller1() -> None:
+        caller1_key.append(
+            load_or_create_master_key(kf, use_keychain=True, service="tokdsl-cross")
+        )
+
+    def run_caller2() -> None:
+        assert entered_failing_set.wait(timeout=2.0)
+        caller2_started.set()
+        caller2_key.append(
+            load_or_create_master_key(kf, use_keychain=True, service="tokdsl-cross")
+        )
+
+    t1 = threading.Thread(target=run_caller1)
+    t2 = threading.Thread(target=run_caller2)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert len(caller1_key) == 1 and len(caller2_key) == 1
+    assert caller1_key[0] == caller2_key[0]
+    assert kf.read_bytes() == caller1_key[0]
+    assert stat.S_IMODE(kf.stat().st_mode) == 0o600
+    assert base64.b64decode(store[("tokdsl-cross", "master_key")], validate=True) == caller1_key[0]
