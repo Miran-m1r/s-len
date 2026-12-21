@@ -362,6 +362,37 @@ def test_compress_test_pytest_failure_preserves_embedded_go_lines_in_order():
     assert out == raw.rstrip("\n")
 
 
+def test_compress_test_go_buffer_ignores_embedded_failure_headers(tmp_path: Path):
+    s = SessionStore(tmp_path / "sess", "s_go_hdr")
+    raw = (
+        "=== RUN   TestPassWithMarker\n"
+        "failures:\n"
+        "=== FAILURES ===\n"
+        "--- PASS: TestPassWithMarker (0.00s)\n"
+        "=== RUN   TestFailWithMarker\n"
+        "failures:\n"
+        "    err_test.go:12: bad\n"
+        "--- FAIL: TestFailWithMarker (0.01s)\n"
+        "FAIL\n"
+        "FAIL\tgithub.com/org/pkg\t0.012s\n"
+    )
+    out = compress_output(raw, "test", session=s)
+    assert "TestPassWithMarker" not in out
+    assert "=== FAILURES ===" not in out
+    assert out.startswith(
+        "=== RUN   TestFailWithMarker\n"
+        "failures:\n"
+        "    err_test.go:12: bad\n"
+        "--- FAIL: TestFailWithMarker (0.01s)\n"
+        "FAIL\n"
+        "FAIL\tgithub.com/org/pkg\t0.012s\n"
+    )
+    assert "4 lines -> slice:a" in out
+    archived = s.get_slice("a")
+    assert "TestPassWithMarker" in archived
+    assert "=== FAILURES ===" in archived
+
+
 def test_compress_traceback_folds_root_before_lib_detection(tmp_path: Path):
     s = SessionStore(tmp_path / "sess", "s_venv_root")
     tb = (

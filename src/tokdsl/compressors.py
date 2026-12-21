@@ -425,12 +425,12 @@ def _compress_test(
             out.append(_fold_roots(line, roots))
             continue
 
-        if _PYTEST_FAIL_SECTION_RE.match(line):
+        if go_buffer is None and _PYTEST_FAIL_SECTION_RE.match(line):
             in_pytest_failure = True
             out.append(_fold_roots(line, roots))
             continue
 
-        if _CARGO_FAIL_SECTION_RE.match(line):
+        if go_buffer is None and _CARGO_FAIL_SECTION_RE.match(line):
             in_cargo_failure = True
             out.append(_fold_roots(line, roots))
             continue
