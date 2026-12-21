@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import errno
+import fcntl
 import hashlib
 import hmac
 import json
@@ -123,6 +124,115 @@ def _read_existing_key_file(key_file: Path) -> bytes | None:
     return data
 
 
+@contextmanager
+def _lock_key_file(resolved_path: Path) -> Iterator[None]:
+    lock_path = Path(f"{resolved_path}.lock")
+    fd: int | None = None
+    for _ in range(_OPEN_MAX_RETRIES):
+        try:
+            candidate = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"Key lock file must not be a symlink: {lock_path}") from exc
+            raise
+        acquired = False
+        try:
+            os.fchmod(candidate, 0o600)
+            fcntl.flock(candidate, fcntl.LOCK_EX)
+            acquired = True
+            try:
+                st = os.lstat(lock_path)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise PermissionError(f"Key lock file must not be a symlink: {lock_path}")
+            fst = os.fstat(candidate)
+            if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                continue
+            fd = candidate
+            break
+        finally:
+            if fd is None:
+                try:
+                    if acquired:
+                        fcntl.flock(candidate, fcntl.LOCK_UN)
+                finally:
+                    os.close(candidate)
+    if fd is None:
+        raise RuntimeError(f"Failed to acquire stable key lock file: {lock_path}")
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _decode_keychain_key(stored: str, service: str) -> bytes:
+    try:
+        decoded = base64.b64decode(stored, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(
+            f"Invalid master key encoding in keychain service {service!r}"
+        ) from exc
+    if len(decoded) != _KEY_LEN:
+        raise ValueError(
+            f"Invalid master key length in keychain service {service!r}: "
+            f"expected {_KEY_LEN} bytes"
+        )
+    return decoded
+
+
+def _write_key_file_atomic(resolved_path: Path, candidate: bytes) -> bytes | None:
+    tmp_path: Path | None = None
+    try:
+        for _ in range(_OPEN_MAX_RETRIES):
+            attempt = resolved_path.parent / f".{resolved_path.name}.{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(
+                    attempt,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                )
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise PermissionError(
+                        f"Key temp file must not be a symlink: {attempt}"
+                    ) from exc
+                raise
+            tmp_path = attempt
+            try:
+                os.fchmod(fd, 0o600)
+                view = memoryview(candidate)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(f"Short write creating key file: {resolved_path}")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            break
+        else:
+            raise RuntimeError(f"Failed to allocate temp key file in: {resolved_path.parent}")
+
+        try:
+            os.link(tmp_path, resolved_path)
+        except FileExistsError:
+            return _read_existing_key_file(resolved_path)
+        return candidate
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except FileNotFoundError:
+                pass
+
+
 def _load_or_create_key_file(key_file: Path) -> bytes:
     raw_path = Path(key_file).expanduser()
     _ensure_private_parent(raw_path.parent, "Key file")
@@ -132,62 +242,48 @@ def _load_or_create_key_file(key_file: Path) -> bytes:
         existing = _read_existing_key_file(resolved_path)
         if existing is not None:
             return existing
-        candidate = secrets.token_bytes(_KEY_LEN)
-        try:
-            fd = os.open(
-                resolved_path,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-            )
-        except FileExistsError:
-            continue
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise PermissionError(f"Key file must not be a symlink: {resolved_path}") from exc
-            raise
-        try:
-            os.fchmod(fd, 0o600)
-            view = memoryview(candidate)
-            written = 0
-            while written < len(view):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError(f"Short write creating key file: {resolved_path}")
-                written += n
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        return candidate
+        published = _write_key_file_atomic(resolved_path, secrets.token_bytes(_KEY_LEN))
+        if published is not None:
+            return published
     raise RuntimeError(f"Failed to load or create key file cleanly: {resolved_path}")
 
 
-def _try_keychain(service: str) -> bytes | None:
+def _try_keychain(service: str, key_file: Path) -> bytes | None:
     try:
         stored = keyring.get_password(service, _KEYRING_ACCOUNT)
     except keyring.errors.KeyringError:
         return None
-
     if stored is not None:
-        try:
-            decoded = base64.b64decode(stored, validate=True)
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError(
-                f"Invalid master key encoding in keychain service {service!r}"
-            ) from exc
-        if len(decoded) != _KEY_LEN:
-            raise ValueError(
-                f"Invalid master key length in keychain service {service!r}: "
-                f"expected {_KEY_LEN} bytes"
-            )
-        return decoded
+        return _decode_keychain_key(stored, service)
 
-    candidate = secrets.token_bytes(_KEY_LEN)
-    encoded = base64.b64encode(candidate).decode("ascii")
-    try:
-        keyring.set_password(service, _KEYRING_ACCOUNT, encoded)
-    except keyring.errors.KeyringError:
-        return None
-    return candidate
+    raw_path = Path(key_file).expanduser()
+    _ensure_private_parent(raw_path.parent, "Key file")
+    resolved_path = raw_path.parent.resolve() / raw_path.name
+
+    with _lock_key_file(resolved_path):
+        try:
+            stored = keyring.get_password(service, _KEYRING_ACCOUNT)
+        except keyring.errors.KeyringError:
+            return None
+        if stored is not None:
+            return _decode_keychain_key(stored, service)
+
+        existing = _read_existing_key_file(resolved_path)
+        if existing is not None:
+            encoded = base64.b64encode(existing).decode("ascii")
+            try:
+                keyring.set_password(service, _KEYRING_ACCOUNT, encoded)
+            except keyring.errors.KeyringError:
+                pass
+            return existing
+
+        candidate = secrets.token_bytes(_KEY_LEN)
+        encoded = base64.b64encode(candidate).decode("ascii")
+        try:
+            keyring.set_password(service, _KEYRING_ACCOUNT, encoded)
+        except keyring.errors.KeyringError:
+            return None
+        return candidate
 
 
 def load_or_create_master_key(
@@ -198,7 +294,7 @@ def load_or_create_master_key(
 ) -> bytes:
     """Load or create the 256-bit master key via Keychain or a 0600 key file."""
     if use_keychain:
-        keychain_key = _try_keychain(service)
+        keychain_key = _try_keychain(service, key_file)
         if keychain_key is not None:
             return keychain_key
     return _load_or_create_key_file(key_file)
@@ -397,12 +493,18 @@ class Vault:
         raw_sinks = data.get("allowed_sinks", [])
         if not isinstance(raw_sinks, list) or not all(isinstance(s, str) for s in raw_sinks):
             raise ValueError(f"Vault entry integrity check failed for {alias}")
+        raw_origin_path = data.get("origin_path")
+        raw_origin_key = data.get("origin_key")
+        if raw_origin_path is not None and not isinstance(raw_origin_path, str):
+            raise ValueError(f"Vault entry integrity check failed for {alias}")
+        if raw_origin_key is not None and not isinstance(raw_origin_key, str):
+            raise ValueError(f"Vault entry integrity check failed for {alias}")
         return AliasRecord(
             alias=alias,
             category=str(data.get("category", "")),
             value=data["value"],
-            origin_path=data.get("origin_path"),
-            origin_key=data.get("origin_key"),
+            origin_path=raw_origin_path or None,
+            origin_key=raw_origin_key or None,
             allowed_sinks=tuple(raw_sinks),
         )
 
@@ -416,6 +518,8 @@ class Vault:
         allowed_sinks: tuple[str, ...] = (),
     ) -> str:
         """Deterministically mask a value into a letter-only alias and store it encrypted."""
+        origin_path = origin_path or None
+        origin_key = origin_key or None
         lookup = self._value_lookup_hmac(value)
         with self._db(write=True) as conn:
             row = conn.execute(
@@ -425,6 +529,8 @@ class Vault:
             if row is not None:
                 alias, nonce, ciphertext = row
                 existing = self._decrypt_record(alias, nonce, ciphertext)
+                if not hmac.compare_digest(lookup, self._value_lookup_hmac(existing.value)):
+                    raise ValueError(f"Vault entry integrity check failed for {alias}")
                 merged_origin_path = existing.origin_path or origin_path
                 merged_origin_key = existing.origin_key or origin_key
                 extra_sinks: list[str] = list(allowed_sinks)
@@ -493,7 +599,7 @@ class Vault:
         nonce, ciphertext = row
         record = self._decrypt_record(alias, nonce, ciphertext)
         origin_allowed = (
-            record.origin_path is not None and sink == f"file:{record.origin_path}"
+            bool(record.origin_path) and sink == f"file:{record.origin_path}"
         )
         if origin_allowed or sink in record.allowed_sinks:
             return record.value

@@ -4,6 +4,9 @@ import base64
 import os
 import sqlite3
 import stat
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import keyring
@@ -282,3 +285,122 @@ def test_alias_record_dataclass():
     )
     assert rec.alias == "$ab"
     assert rec.allowed_sinks == ("env:KEY",)
+
+
+def test_keychain_reuses_existing_fallback_key_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    kf = tmp_path / "master.key"
+    fallback_key = load_or_create_master_key(kf, use_keychain=False)
+
+    store: dict[tuple[str, str], str] = {}
+
+    def fake_get(service: str, account: str) -> str | None:
+        return store.get((service, account))
+
+    def fake_set(service: str, account: str, value: str) -> None:
+        store[(service, account)] = value
+
+    monkeypatch.setattr(keyring, "get_password", fake_get)
+    monkeypatch.setattr(keyring, "set_password", fake_set)
+
+    reused = load_or_create_master_key(kf, use_keychain=True, service="tokdsl-reuse")
+    assert reused == fallback_key
+    assert base64.b64decode(store[("tokdsl-reuse", "master_key")], validate=True) == fallback_key
+
+    # Even if migrating into Keychain raises KeyringError, still returns the existing key.
+    store.clear()
+
+    def fail_set(service: str, account: str, value: str) -> None:
+        raise keyring.errors.KeyringError("keychain write denied")
+
+    monkeypatch.setattr(keyring, "set_password", fail_set)
+    reused_no_migrate = load_or_create_master_key(kf, use_keychain=True, service="tokdsl-reuse")
+    assert reused_no_migrate == fallback_key
+
+
+def test_concurrent_master_key_init_converges_single_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    kf = tmp_path / "race.key"
+    workers = 8
+    file_barrier = threading.Barrier(workers)
+
+    def load_file_worker(_: int) -> bytes:
+        file_barrier.wait()
+        return load_or_create_master_key(kf, use_keychain=False)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        file_keys = list(pool.map(load_file_worker, range(workers)))
+
+    assert len(set(file_keys)) == 1
+    assert len(file_keys[0]) == 32
+    assert stat.S_IMODE(kf.stat().st_mode) == 0o600
+    assert list(tmp_path.glob(f".{kf.name}.*.tmp")) == []
+
+    kc_kf = tmp_path / "kc_race.key"
+    store: dict[tuple[str, str], str] = {}
+    store_lock = threading.Lock()
+    set_calls = 0
+
+    def fake_get(service: str, account: str) -> str | None:
+        with store_lock:
+            return store.get((service, account))
+
+    def fake_set(service: str, account: str, value: str) -> None:
+        nonlocal set_calls
+        time.sleep(0.02)
+        with store_lock:
+            set_calls += 1
+            store[(service, account)] = value
+
+    monkeypatch.setattr(keyring, "get_password", fake_get)
+    monkeypatch.setattr(keyring, "set_password", fake_set)
+
+    kc_barrier = threading.Barrier(workers)
+
+    def load_kc_worker(_: int) -> bytes:
+        kc_barrier.wait()
+        return load_or_create_master_key(kc_kf, use_keychain=True, service="tokdsl-race")
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        kc_keys = list(pool.map(load_kc_worker, range(workers)))
+
+    assert len(set(kc_keys)) == 1
+    assert len(kc_keys[0]) == 32
+    assert set_calls == 1
+    assert base64.b64decode(store[("tokdsl-race", "master_key")], validate=True) == kc_keys[0]
+
+
+def test_empty_origin_path_does_not_authorize_empty_file_sink(tmp_path: Path):
+    v = Vault(tmp_path / "vault.sqlite", b"\x0a" * 32)
+    alias = v.mask_value("secret-empty-origin", "secret", origin_path="", origin_key="")
+    with pytest.raises(UnmaskDeniedError):
+        v.resolve_alias(alias, sink="file:")
+
+
+def test_vault_value_hmac_mismatch_rejected(tmp_path: Path):
+    vp = tmp_path / "vault.sqlite"
+    v = Vault(vp, b"\x0b" * 32)
+    a1 = v.mask_value("alpha-secret", "secret", origin_path="/repo/.env")
+    a2 = v.mask_value("beta-secret", "secret", origin_path="/repo/.env")
+
+    with sqlite3.connect(vp) as conn:
+        h1 = conn.execute(
+            "SELECT value_hmac FROM entries WHERE alias = ?", (a1,)
+        ).fetchone()[0]
+        h2 = conn.execute(
+            "SELECT value_hmac FROM entries WHERE alias = ?", (a2,)
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE entries SET value_hmac = ? WHERE alias = ?", ("tmp-swap", a1)
+        )
+        conn.execute(
+            "UPDATE entries SET value_hmac = ? WHERE alias = ?", (h1, a2)
+        )
+        conn.execute(
+            "UPDATE entries SET value_hmac = ? WHERE alias = ?", (h2, a1)
+        )
+
+    with pytest.raises(ValueError):
+        v.mask_value("alpha-secret", "secret", origin_path="/repo/.env")
