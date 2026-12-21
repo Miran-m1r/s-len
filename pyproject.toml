@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokdsl"
+version = "0.1.0"
+description = "Cross-tokenizer-optimized AI DSL with safety-gated macros and deterministic privacy masking"
+requires-python = ">=3.12"
+dependencies = [
+    "cryptography>=42",
+    "keyring",
+    "tiktoken",
+]
+
+[project.optional-dependencies]
+bench = [
+    "ctok",
+    "transformers",
+    "tokenizers",
+]
+
+[project.scripts]
+tokdsl = "tokdsl.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
