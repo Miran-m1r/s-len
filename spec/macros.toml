@@ -1,0 +1,525 @@
+# Declarative macro registry for tokdsl v0.1.
+# Primary `op` tokens match locked minimized opcodes in spec/tokens.json.
+# All subprocess execution uses explicit argv lists with shell=False.
+
+# ---------------------------------------------------------------------------
+# fs domain
+# ---------------------------------------------------------------------------
+
+[[macro]]
+id = "fs.read"
+op = "r"
+domain = "fs"
+summary = "Read file (optional 1-based start end range); binary-safe and masked"
+handler = "fs_read"
+risk_tier = "T0"
+output_compressor = "raw"
+allowed_unmask_sinks = []
+core = true
+args = [
+    { name = "path", type = "path" },
+    { name = "start", type = "int", required = false, min = 1 },
+    { name = "end", type = "int", required = false, min = 1 },
+]
+
+[[macro]]
+id = "fs.write"
+op = "w"
+domain = "fs"
+summary = "Write verbatim <<N body to file; unmasks only same-origin aliases"
+handler = "fs_write"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = ["file:origin"]
+core = true
+args = [
+    { name = "path", type = "path" },
+]
+
+[[macro]]
+id = "fs.patch"
+op = "p"
+domain = "fs"
+summary = "Exact single-match patch using <<<FIND / ===REPLACE / >>>END in <<N body"
+handler = "fs_patch"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = ["file:origin"]
+core = true
+args = [
+    { name = "path", type = "path" },
+]
+
+[[macro]]
+id = "fs.grep"
+op = "g"
+domain = "fs"
+summary = "Regex search via rg or Python fallback, skipping binary/ignored dirs"
+handler = "fs_grep"
+risk_tier = "T0"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = true
+args = [
+    { name = "pattern", type = "str" },
+    { name = "path", type = "path", required = false },
+]
+
+[[macro]]
+id = "fs.tree"
+op = "ls"
+domain = "fs"
+summary = "List directory tree skipping .git, node_modules, and __pycache__"
+handler = "fs_tree"
+risk_tier = "T0"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = true
+args = [
+    { name = "path", type = "path", required = false },
+]
+
+[[macro]]
+id = "fs.mkdir"
+op = "mkdir"
+domain = "fs"
+summary = "Create directory (parents included) inside trusted roots"
+handler = "fs_mkdir"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "path", type = "path" },
+]
+
+[[macro]]
+id = "fs.mv"
+op = "mv"
+domain = "fs"
+summary = "Move or rename file/directory within trusted roots"
+handler = "fs_mv"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "src", type = "path" },
+    { name = "dst", type = "path" },
+]
+
+[[macro]]
+id = "fs.cp"
+op = "cp"
+domain = "fs"
+summary = "Copy file/directory within trusted roots"
+handler = "fs_cp"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "src", type = "path" },
+    { name = "dst", type = "path" },
+]
+
+[[macro]]
+id = "fs.stat"
+op = "stat"
+domain = "fs"
+summary = "Compact file metadata (kind, size, mode, mtime)"
+handler = "fs_stat"
+risk_tier = "T0"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "path", type = "path" },
+]
+
+[[macro]]
+id = "fs.rm"
+op = "del"
+domain = "fs"
+summary = "Delete file, symlink, or directory (T2; refuses trusted root)"
+handler = "fs_rm"
+risk_tier = "T2"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = true
+args = [
+    { name = "path", type = "path" },
+]
+
+# ---------------------------------------------------------------------------
+# git domain
+# ---------------------------------------------------------------------------
+
+[[macro]]
+id = "git.status"
+op = "gs"
+domain = "git"
+summary = "Git short status with branch header"
+argv = ["git", "status", "--short", "--branch"]
+risk_tier = "T0"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = true
+args = []
+
+[[macro]]
+id = "git.diff"
+op = "gd"
+domain = "git"
+summary = "Git diff (optional ref)"
+handler = "git_diff"
+risk_tier = "T0"
+output_compressor = "diff"
+allowed_unmask_sinks = []
+core = true
+args = [
+    { name = "ref", type = "str", required = false },
+]
+
+[[macro]]
+id = "git.log"
+op = "log"
+domain = "git"
+summary = "Git oneline commit log (default 10 commits)"
+handler = "git_log"
+risk_tier = "T0"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = true
+args = [
+    { name = "count", type = "int", required = false, min = 1, max = 200 },
+]
+
+[[macro]]
+id = "git.branch"
+op = "br"
+domain = "git"
+summary = "List local git branches with latest commit summary"
+argv = ["git", "branch", "--list", "--verbose"]
+risk_tier = "T0"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = true
+args = []
+
+[[macro]]
+id = "git.commit"
+op = "gc"
+domain = "git"
+summary = "Commit staged git changes with message"
+handler = "git_commit"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = true
+args = [
+    { name = "message", type = "str" },
+]
+
+[[macro]]
+id = "git.stash"
+op = "st"
+domain = "git"
+summary = "Git stash action (push/pop/list/apply; drop is T2)"
+handler = "git_stash"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "action", type = "enum", required = false, choices = ["push", "pop", "list", "apply", "drop"] },
+]
+
+[[macro]]
+id = "git.ship"
+op = "push"
+domain = "git"
+summary = "Stage all, commit, and push branch to origin (T2)"
+handler = "git_ship"
+risk_tier = "T2"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = true
+args = [
+    { name = "branch", type = "str" },
+    { name = "message", type = "str" },
+]
+
+[[macro]]
+id = "git.pull"
+op = "pull"
+domain = "git"
+summary = "Git pull from remote (T2)"
+handler = "git_pull"
+risk_tier = "T2"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "remote", type = "str", required = false },
+    { name = "branch", type = "str", required = false },
+]
+
+# ---------------------------------------------------------------------------
+# gh domain
+# ---------------------------------------------------------------------------
+
+[[macro]]
+id = "gh.pr_list"
+op = "prs"
+domain = "gh"
+summary = "List open GitHub pull requests"
+argv = ["gh", "pr", "list", "--limit", "20"]
+risk_tier = "T0"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = false
+args = []
+
+[[macro]]
+id = "gh.pr_create"
+op = "pr"
+domain = "gh"
+summary = "Create GitHub pull request (T2)"
+handler = "gh_pr_create"
+risk_tier = "T2"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "title", type = "str" },
+    { name = "body", type = "str", required = false },
+]
+
+# ---------------------------------------------------------------------------
+# dev domain
+# ---------------------------------------------------------------------------
+
+[[macro]]
+id = "dev.test"
+op = "t"
+domain = "dev"
+summary = "Run auto-detected test suite (pytest/jest/vitest/cargo/go)"
+handler = "dev_test"
+risk_tier = "T1"
+output_compressor = "test"
+allowed_unmask_sinks = []
+core = true
+args = [
+    { name = "target", type = "str", required = false },
+]
+
+[[macro]]
+id = "dev.build"
+op = "b"
+domain = "dev"
+summary = "Run auto-detected project build"
+handler = "dev_build"
+risk_tier = "T1"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = true
+args = []
+
+[[macro]]
+id = "dev.lint"
+op = "lint"
+domain = "dev"
+summary = "Run auto-detected linter or static check"
+handler = "dev_lint"
+risk_tier = "T1"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = false
+args = []
+
+[[macro]]
+id = "dev.pkg_add"
+op = "pk"
+domain = "dev"
+summary = "Install package via auto-detected package manager (T2)"
+handler = "dev_pkg_add"
+risk_tier = "T2"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "package", type = "str" },
+]
+
+# ---------------------------------------------------------------------------
+# os domain (macOS adapter)
+# ---------------------------------------------------------------------------
+
+[[macro]]
+id = "os.app_open"
+op = "app"
+domain = "os"
+summary = "Open macOS application with open -a (enforces allowed_apps)"
+handler = "os_app_open"
+os_adapter = "macos"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "name", type = "str" },
+]
+
+[[macro]]
+id = "os.url_open"
+op = "url"
+domain = "os"
+summary = "Open http/https URL via macOS open (refuses secret unmasking)"
+handler = "os_url_open"
+os_adapter = "macos"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "url", type = "url" },
+]
+
+[[macro]]
+id = "os.reveal"
+op = "rv"
+domain = "os"
+summary = "Reveal trusted path in macOS Finder (open -R)"
+handler = "os_reveal"
+os_adapter = "macos"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "path", type = "path" },
+]
+
+[[macro]]
+id = "os.ps"
+op = "ps"
+domain = "os"
+summary = "List running processes"
+argv = ["ps", "-eo", "pid,ppid,pcpu,pmem,comm"]
+os_adapter = "macos"
+risk_tier = "T0"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = false
+args = []
+
+[[macro]]
+id = "os.port"
+op = "port"
+domain = "os"
+summary = "Inspect listening process on TCP port via lsof"
+handler = "os_port"
+os_adapter = "macos"
+risk_tier = "T0"
+output_compressor = "log"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "port", type = "port" },
+]
+
+[[macro]]
+id = "os.kill"
+op = "kill"
+domain = "os"
+summary = "Send signal to PID (T2; default TERM)"
+handler = "os_kill"
+os_adapter = "macos"
+risk_tier = "T2"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "pid", type = "pid" },
+    { name = "signal", type = "enum", required = false, choices = ["TERM", "KILL", "INT", "HUP"] },
+]
+
+[[macro]]
+id = "os.clip_get"
+op = "cb"
+domain = "os"
+summary = "Read macOS clipboard via pbpaste (T2; masked output)"
+handler = "os_clip_get"
+os_adapter = "macos"
+risk_tier = "T2"
+output_compressor = "raw"
+allowed_unmask_sinks = []
+core = false
+args = []
+
+[[macro]]
+id = "os.clip_set"
+op = "clips"
+domain = "os"
+summary = "Write text to macOS clipboard via pbcopy (refuses secret unmasking)"
+handler = "os_clip_set"
+os_adapter = "macos"
+risk_tier = "T1"
+output_compressor = "line"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "text", type = "str", required = false },
+]
+
+[[macro]]
+id = "os.env_names"
+op = "env"
+domain = "os"
+summary = "List environment variable names only (never values)"
+handler = "os_env_names"
+os_adapter = "macos"
+risk_tier = "T0"
+output_compressor = "raw"
+allowed_unmask_sinks = []
+core = false
+args = []
+
+# ---------------------------------------------------------------------------
+# net domain
+# ---------------------------------------------------------------------------
+
+[[macro]]
+id = "net.http"
+op = "http"
+domain = "net"
+summary = "HTTP request (localhost GET=T0; external/write/auth=T2 with allowed_http_hosts)"
+handler = "net_http"
+risk_tier = "T0"
+output_compressor = "log"
+allowed_unmask_sinks = ["http:host"]
+core = false
+args = [
+    { name = "url", type = "url" },
+    { name = "method", type = "enum", required = false, choices = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] },
+]
+
+# ---------------------------------------------------------------------------
+# raw domain
+# ---------------------------------------------------------------------------
+
+[[macro]]
+id = "raw.run"
+op = "run"
+domain = "raw"
+summary = "Run allowlisted command with shell=False (non-allowlisted=T2)"
+handler = "raw_run"
+risk_tier = "T0"
+output_compressor = "raw"
+allowed_unmask_sinks = []
+core = false
+args = [
+    { name = "cmd", type = "str" },
+    { name = "arg", type = "str", required = false, variadic = true },
+]
