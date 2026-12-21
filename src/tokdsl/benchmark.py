@@ -24,7 +24,6 @@ TURNS: tuple[int, ...] = (1, 3, 5, 10, 25, 50)
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_FIXTURES_DIR = _REPO_ROOT / "tests" / "fixtures"
 _SKILL_MD_PATH = _REPO_ROOT / "SKILL.md"
-_GATE_SCORERS: tuple[str, ...] = ("o200k_base", "cl100k_base", "single_digit_proxy")
 
 _ENV_SECRET_KEYS: frozenset[str] = frozenset(
     {"OPENAI_API_KEY", "GITHUB_TOKEN", "DATABASE_URL", "SESSION_SECRET"}
@@ -55,6 +54,7 @@ def _build_temp_engine(tmp_path: Path) -> tuple[Engine, Path, SessionStore]:
     state_dir.mkdir(parents=True, mode=0o700)
     cfg_path = cfg_dir / "config.toml"
     cfg_path.write_text("", encoding="utf-8")
+    os.chmod(cfg_path, 0o600)
 
     cfg = load_config(config_path=cfg_path, cli_roots=[repo], state_dir=state_dir)
     engine = Engine(cfg, use_keychain=False, master_key=os.urandom(32))
@@ -126,6 +126,7 @@ def _build_workloads(
     (repo / ".env.example").write_text(env_example_raw, encoding="utf-8")
 
     batch_calls = json.loads(batch_raw)
+    batch_raw_minified = json.dumps(batch_calls, separators=(",", ":"))
     dsl_batch_lines = [
         f"r {call['function']['arguments']['Path']} "
         f"{call['function']['arguments']['StartLine']} "
@@ -178,7 +179,7 @@ def _build_workloads(
         },
         {
             "name": "file_batch",
-            "raw": batch_raw,
+            "raw": batch_raw_minified,
             "compressed": batch_compressed,
         },
         {
@@ -426,10 +427,8 @@ def run_benchmark(
         and secret_leaks == 0
         and t2_allowed == 0
         and all(
-            net_savings_curve[name]["uncached"][5] > 0
-            and net_savings_curve[name]["cached"][3] > 0
-            for name in _GATE_SCORERS
-            if name in net_savings_curve
+            curve["uncached"][5] > 0 and curve["cached"][3] > 0
+            for curve in net_savings_curve.values()
         )
     )
 
@@ -522,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PREFIX",
         help="Simulated MCP tool-name prefix",
     )
-    args = parser.parse_args([] if argv is None else argv)
+    args = parser.parse_args(argv)
     result = run_benchmark(args.fixtures, mcp_prefix=args.mcp_prefix)
     if args.json:
         print(json.dumps(result, indent=2))

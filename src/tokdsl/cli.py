@@ -146,7 +146,7 @@ def _cmd_reset(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_bench(_args: argparse.Namespace) -> int:
+def _cmd_bench(args: argparse.Namespace) -> int:
     try:
         benchmark = importlib.import_module("tokdsl.benchmark")
     except ModuleNotFoundError as exc:
@@ -156,7 +156,14 @@ def _cmd_bench(_args: argparse.Namespace) -> int:
         raise
     entry = getattr(benchmark, "main", None)
     if callable(entry):
-        rc = entry()
+        bench_argv: list[str] = []
+        if args.json:
+            bench_argv.append("--json")
+        if args.fixtures is not None:
+            bench_argv.extend(["--fixtures", args.fixtures])
+        if args.mcp_prefix is not None:
+            bench_argv.extend(["--mcp-prefix", args.mcp_prefix])
+        rc = entry(bench_argv)
         return 0 if rc is None else int(rc)
     print("tokdsl.benchmark has no main() entry point", file=sys.stderr)
     return 2
@@ -197,6 +204,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reset.set_defaults(func=_cmd_reset)
 
     p_bench = sub.add_parser("bench", help="Run offline benchmark suite")
+    p_bench.add_argument("--json", action="store_true", help="Emit JSON report")
+    p_bench.add_argument("--fixtures", default=None, metavar="PATH", help="Fixtures directory")
+    p_bench.add_argument(
+        "--mcp-prefix",
+        default=None,
+        metavar="PREFIX",
+        help="Simulated MCP tool-name prefix",
+    )
     p_bench.set_defaults(func=_cmd_bench)
 
     return parser

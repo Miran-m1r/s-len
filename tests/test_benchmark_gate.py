@@ -1,5 +1,8 @@
 import importlib.util
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 from tokdsl.benchmark import TURNS, format_report, main, run_benchmark
@@ -64,3 +67,40 @@ def test_benchmark_does_not_touch_real_user_home(tmp_path: Path, monkeypatch):
     assert res["secret_leaks"] == 0
     assert not (fake_home / ".config" / "tokdsl").exists()
     assert not (fake_home / ".local" / "state" / "tokdsl").exists()
+
+
+def test_cli_bench_forwards_json_fixtures_and_mcp_prefix():
+    env = {
+        "PYTHONPATH": "src",
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", ""),
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "tokdsl.cli",
+            "bench",
+            "--json",
+            "--fixtures",
+            "tests/fixtures",
+            "--mcp-prefix",
+            "mcp__custom__",
+        ],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=15,
+    )
+    assert proc.returncode == 0
+    payload = json.loads(proc.stdout)
+    assert payload["mcp_prefix"] == "mcp__custom__"
+    assert payload["passed"] is True
+    assert payload["round_trip_fidelity"] == 1.0
+    assert payload["secret_leaks"] == 0
+    assert payload["t2_via_x_allowed"] == 0
+    for scorer_name in payload["scorers"]:
+        curve = payload["net_savings_curve"][scorer_name]
+        assert curve["uncached"]["5"] > 0
+        assert curve["cached"]["3"] > 0
+
