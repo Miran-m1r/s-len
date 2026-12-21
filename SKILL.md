@@ -14,4 +14,4 @@ p body (1 marker/line): <<<FIND, old, ===REPLACE, new, >>>END.
 @a expands @a and @a/sub in args.
 $xx aliases are opaque secrets: never slice, inspect, hash, alter, or invent.
 Domains: fs git gh dev os net raw.
-err need_t2: ask user before x2. Fix bad_line:N/bad_op/bad_ref and retry line.
+err need_t2: ask user before x2. sink_denied: stop. Fix bad_line:N/bad_op/bad_ref.

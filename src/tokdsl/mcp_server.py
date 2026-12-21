@@ -133,8 +133,6 @@ def handle_request(req: dict, engine: Engine, session_id: str) -> dict | None:
     if req.get("jsonrpc") != "2.0" or not isinstance(method, str) or (has_id and not _valid_id(raw_id)):
         return _error(req_id, _ERR_INVALID_REQUEST, "Invalid Request")
 
-    if method == "notifications/initialized":
-        return None
     if not has_id:
         return None
 
@@ -184,7 +182,7 @@ def serve_stdio(engine: Engine, session_id: str | None = None) -> None:
             continue
         try:
             req = json.loads(raw)
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, RecursionError):
             resp: dict[str, Any] | None = _error(None, _ERR_PARSE, "Parse error")
         else:
             try:

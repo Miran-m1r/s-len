@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import errno
 import importlib
 import os
@@ -55,15 +56,23 @@ def _write_line_output(text: str) -> None:
     sys.stdout.flush()
 
 
+def _validate_session_id(session_id: str | None, *, allow_none: bool = False) -> None:
+    if session_id is None and allow_none:
+        return
+    if session_id is None or _SESSION_ID_RE.fullmatch(session_id) is None:
+        raise ValueError(f"Invalid session_id: {session_id!r}")
+
+
 def _cmd_mcp(args: argparse.Namespace) -> int:
-    engine = _build_engine(args)
-    if args.session is not None and _SESSION_ID_RE.fullmatch(args.session) is None:
-        raise ValueError(f"Invalid session_id: {args.session!r}")
+    _validate_session_id(args.session, allow_none=True)
+    with contextlib.redirect_stdout(sys.stderr):
+        engine = _build_engine(args)
     serve_stdio(engine, session_id=args.session)
     return 0
 
 
 def _cmd_exec(args: argparse.Namespace) -> int:
+    _validate_session_id(args.session)
     script = sys.stdin.read() if (args.script is None or args.script == "-") else args.script
     engine = _build_engine(args)
     out = engine.execute(script, allow_t2=args.t2, session_id=args.session)
@@ -72,6 +81,7 @@ def _cmd_exec(args: argparse.Namespace) -> int:
 
 
 def _cmd_wrap(args: argparse.Namespace) -> int:
+    _validate_session_id(args.session)
     cmd = list(args.cmd)
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -103,7 +113,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     if not cfg.audit_path.exists():
         return 0
     try:
-        fd = os.open(cfg.audit_path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(
+            cfg.audit_path,
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+        )
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise PermissionError(f"Audit log must not be a symlink: {cfg.audit_path}") from exc

@@ -69,10 +69,32 @@ def test_mcp_stdio_roundtrip_and_t2_refusal(tmp_path: Path):
     assert proc.returncode == 0
     replies = [json.loads(line) for line in proc.stdout.strip().splitlines()]
     assert len(replies) == 4
+    assert replies[0]["result"]["protocolVersion"]
+    assert "tools" in replies[0]["result"]["capabilities"]
     tools = [t["name"] for t in replies[1]["result"]["tools"]]
     assert tools == ["x", "x2", "h"]
     assert "hello world" in replies[2]["result"]["content"][0]["text"]
     assert "err need_t2" in replies[3]["result"]["content"][0]["text"]
+    assert (root / "hello.txt").exists()
+
+    x2_msg = {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "x2", "arguments": {"s": f"del {root}/hello.txt"}},
+    }
+    proc2 = subprocess.run(
+        [sys.executable, "-m", "tokdsl.cli", "mcp", "--root", str(root)],
+        input=json.dumps(x2_msg) + "\n",
+        text=True,
+        capture_output=True,
+        env=_subproc_env(tmp_path),
+        timeout=15,
+    )
+    assert proc2.returncode == 0
+    reply2 = json.loads(proc2.stdout.strip())
+    assert reply2["result"]["content"][0]["text"].startswith("ok")
+    assert not (root / "hello.txt").exists()
 
 
 def test_mcp_binary_read_safe_jsonrpc(tmp_path: Path):
@@ -130,6 +152,12 @@ def test_mcp_protocol_errors_and_safe_loop(tmp_path: Path, monkeypatch):
         engine,
         "sess1",
     ) is None
+    notif_with_id = mcp_server.handle_request(
+        {"jsonrpc": "2.0", "id": 99, "method": "notifications/initialized"},
+        engine,
+        "sess1",
+    )
+    assert notif_with_id["error"]["code"] == -32601
 
     ping = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "ping"}, engine, "sess1")
     assert ping == {"jsonrpc": "2.0", "id": 1, "result": {}}
@@ -192,6 +220,15 @@ def test_mcp_protocol_errors_and_safe_loop(tmp_path: Path, monkeypatch):
     err_text = err_resp["result"]["content"][0]["text"]
     assert secret not in err_text
     assert alias in err_text
+
+    # Verify RecursionError during json.loads returns -32700 without crashing the loop.
+    with patch.object(mcp_server.json, "loads", side_effect=RecursionError("max depth")):
+        rec_out = io.StringIO()
+        monkeypatch.setattr(sys, "stdin", io.StringIO("{\"a\":1}\n"))
+        monkeypatch.setattr(sys, "stdout", rec_out)
+        mcp_server.serve_stdio(engine)
+    rec_reply = json.loads(rec_out.getvalue().strip())
+    assert rec_reply["error"]["code"] == -32700
 
     # serve_stdio handles malformed JSON, stray print to stdout, and still replies cleanly.
     target = root / "a.txt"
@@ -349,3 +386,68 @@ def test_cli_subcommands(tmp_path: Path):
     if not Path("src/tokdsl/benchmark.py").exists():
         assert p.returncode != 0
         assert "benchmark" in p.stderr.lower()
+
+
+def test_cli_mask_source_and_validation_edges(tmp_path: Path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    env_file = root / ".env"
+    env_secret = "s3cr3tEnvValue987654321"
+    env_content = f"PORT=3000\nAPI_KEY={env_secret}\n"
+    env_file.write_text(env_content)
+    env = _subproc_env(tmp_path)
+
+    # mask --source applies smart .env mode (masks API_KEY, preserves PORT=3000)
+    p = subprocess.run(
+        [sys.executable, "-m", "tokdsl.cli", "mask", "--root", str(root), "--source", str(env_file)],
+        input=env_content, text=True, capture_output=True, env=env, timeout=15,
+    )
+    assert p.returncode == 0
+    assert "PORT=3000" in p.stdout
+    assert env_secret not in p.stdout
+    assert "API_KEY=$" in p.stdout
+
+    # audit --tail 0 fails cleanly
+    p = subprocess.run(
+        [sys.executable, "-m", "tokdsl.cli", "audit", "--tail", "0"],
+        text=True, capture_output=True, env=env, timeout=15,
+    )
+    assert p.returncode != 0
+
+    # wrap -- with empty command fails cleanly
+    p = subprocess.run(
+        [sys.executable, "-m", "tokdsl.cli", "wrap", "--root", str(root), "--"],
+        text=True, capture_output=True, env=env, timeout=15,
+    )
+    assert p.returncode != 0
+
+    # symlinked audit.jsonl returns non-zero
+    state_dir = tmp_path / ".local" / "state" / "tokdsl"
+    state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    real_file = tmp_path / "real.jsonl"
+    real_file.write_text('{"ok":true}\n')
+    audit_link = state_dir / "audit.jsonl"
+    audit_link.symlink_to(real_file)
+    p = subprocess.run(
+        [sys.executable, "-m", "tokdsl.cli", "audit", "--tail", "5"],
+        text=True, capture_output=True, env=env, timeout=15,
+    )
+    assert p.returncode != 0
+
+    # invalid --session ../x fails before creating state_dir / default.sqlite
+    clean_home = tmp_path / "clean_home"
+    clean_home.mkdir()
+    clean_env = _subproc_env(clean_home)
+    for args in (
+        ["mcp", "--root", str(root), "--session", "../x"],
+        ["exec", "--root", str(root), "--session", "../x", "ls"],
+        ["wrap", "--root", str(root), "--session", "../x", "--", sys.executable, "-c", "pass"],
+        ["reset", "--session", "../x"],
+    ):
+        p = subprocess.run(
+            [sys.executable, "-m", "tokdsl.cli", *args],
+            input="", text=True, capture_output=True, env=clean_env, timeout=15,
+        )
+        assert p.returncode != 0
+        assert p.stdout == ""
+    assert not (clean_home / ".local" / "state" / "tokdsl").exists()
