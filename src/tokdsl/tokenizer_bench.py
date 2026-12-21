@@ -162,10 +162,10 @@ def load_scorers(use_hf: bool = False) -> dict[str, Scorer]:
     sd_proxy = _build_single_digit_proxy()
 
     scorers: dict[str, Scorer] = {
-        "cl100k_base": lambda text: len(cl100k.encode(text)),
-        "o200k_base": lambda text: len(o200k.encode(text)),
-        "o200k_harmony": lambda text: len(o200k_harmony.encode(text)),
-        "single_digit_proxy": lambda text: len(sd_proxy.encode(text)),
+        "cl100k_base": lambda text: len(cl100k.encode(text, disallowed_special=())),
+        "o200k_base": lambda text: len(o200k.encode(text, disallowed_special=())),
+        "o200k_harmony": lambda text: len(o200k_harmony.encode(text, disallowed_special=())),
+        "single_digit_proxy": lambda text: len(sd_proxy.encode(text, disallowed_special=())),
     }
 
     try:
@@ -238,12 +238,6 @@ def score_candidates(candidates: list[str], scorers: dict[str, Scorer]) -> dict[
     }
 
 
-def _ctok_sample_pairs() -> list[str]:
-    # Deterministic uniform sample of 26 pairs covering every starting letter plus probes.
-    diag = [ch + ch for ch in ALIAS_ALPHABET]
-    return list(dict.fromkeys(ALIAS_PROBES + diag))
-
-
 def _measure_prefix_stats(
     prefix: str,
     scorers: dict[str, Scorer],
@@ -252,12 +246,10 @@ def _measure_prefix_stats(
 ) -> tuple[dict[str, int], dict[str, float], int, float]:
     max_by_scorer: dict[str, int] = {}
     mean_by_scorer: dict[str, float] = {}
-    ctok_pairs = _ctok_sample_pairs()
 
     for name, fn in scorers.items():
-        pairs = ctok_pairs if name.startswith("ctok_") else ALL_LEN2_PAIRS
         base = fn(context_prefix.rstrip()) if context_prefix else 0
-        counts = [fn(f"{context_prefix}{prefix}{pair}") - base for pair in pairs]
+        counts = [fn(f"{context_prefix}{prefix}{pair}") - base for pair in ALL_LEN2_PAIRS]
         max_by_scorer[name] = max(counts)
         mean_by_scorer[name] = round(sum(counts) / len(counts), 3)
 

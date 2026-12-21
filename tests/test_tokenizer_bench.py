@@ -53,6 +53,10 @@ def test_scorers_include_required_baselines():
         assert key in scorers
     assert scorers["single_digit_proxy"]("123456") >= 6
     assert scorers["o200k_base"]("123456") == 2
+    assert scorers["o200k_base"]("<|endoftext|>") >= 1
+    assert scorers["cl100k_base"]("<|endoftext|>") >= 1
+    assert scorers["o200k_harmony"]("<|endoftext|>") >= 1
+    assert scorers["single_digit_proxy"]("<|endoftext|>") >= 1
 
 
 def test_score_candidates_and_alias_scheme():
@@ -64,9 +68,9 @@ def test_score_candidates_and_alias_scheme():
     assert alias["alias_prefix"].isascii() and len(alias["alias_prefix"]) > 0
     assert alias["ref_prefix"].isascii() and len(alias["ref_prefix"]) > 0
     assert alias["alias_prefix"] != alias["ref_prefix"]
-    # Across all 676 two-letter pairs, 10 rare pairs hit 3 tokens on o200k_base/single_digit_proxy
-    # for '$', and ctok_4.7/4.8 (partial 15,283-piece vocab) splits every non-empty ASCII sigil
-    # + 2-letter alias to 3 tokens (4 for '~'), so max_tokens_len2 == 3 is mathematically unavoidable.
+    # Across all 676 two-letter pairs, '$' hits max 3 tokens on o200k_base/single_digit_proxy
+    # (10 rare pairs) and on ctok_4.7/4.8 (600/676 pairs; 76 common bigrams score 2).
+    # Standalone '~' hits max 3 on ctok_4.8 and max 4 on ctok_4.7 (and max 4 in context on both).
     assert alias["max_tokens_len2"] <= 3
     assert alias["probe_max_tokens_len2_by_scorer"]["o200k_base"] <= 2
     assert alias["probe_max_tokens_len2_by_scorer"]["single_digit_proxy"] <= 2
