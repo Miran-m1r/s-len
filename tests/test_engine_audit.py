@@ -256,3 +256,62 @@ def test_engine_binary_read_help_mask_stdin_and_env_example(tmp_path: Path):
     masked = eng.mask_stdin("OPENAI_API_KEY=sk-proj-StdinSecret123456\n", source_path=root / ".env")
     assert "sk-proj-StdinSecret123456" not in masked
     assert eng.vault.find_aliases_in_text(masked)
+
+
+def test_engine_tightens_existing_config_dir_and_rejects_symlink(tmp_path: Path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    existing_cfg_dir = tmp_path / "existing_cfg"
+    existing_cfg_dir.mkdir()
+    os.chmod(existing_cfg_dir, 0o755)
+    cfg_file = existing_cfg_dir / "config.toml"
+    cfg_file.write_text("", encoding="utf-8")
+    existing_state_dir = tmp_path / "existing_state"
+    existing_state_dir.mkdir()
+    os.chmod(existing_state_dir, 0o755)
+
+    cfg = load_config(config_path=cfg_file, state_dir=existing_state_dir, cli_roots=[root])
+    Engine(cfg, use_keychain=False, master_key=b"\x12" * 32)
+    assert stat.S_IMODE(existing_cfg_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(existing_state_dir.stat().st_mode) == 0o700
+
+    link_cfg = tmp_path / "link_cfg"
+    link_cfg.symlink_to(existing_cfg_dir)
+    bad_cfg = dataclasses.replace(cfg, config_dir=link_cfg, key_file=link_cfg / "master.key")
+    with pytest.raises(PermissionError):
+        Engine(bad_cfg, use_keychain=False, master_key=b"\x12" * 32)
+
+
+def test_engine_slice_scrubs_multiline_pem_before_range_slicing(tmp_path: Path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[root])
+    eng = Engine(cfg, use_keychain=False, master_key=b"\x13" * 32)
+    pem_lines = [
+        "-----BEGIN PRIVATE KEY-----",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw",
+        "SECRETBODYLINE2222222222222222222222",
+        "-----END PRIVATE KEY-----",
+        "after-key",
+    ]
+    store = SessionStore(cfg.session_dir, "s_pem", ttl_seconds=cfg.session_ttl_seconds)
+    slice_id = store.save_slice("\r\n".join(pem_lines) + "\r\n")
+
+    out = eng.execute(f"sl {slice_id} 1 3", session_id="s_pem")
+    assert "BEGIN PRIVATE KEY" not in out
+    assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw" not in out
+    assert "SECRETBODYLINE2222222222222222222222" not in out
+    assert eng.vault.find_aliases_in_text(out)
+    assert "after-key" in out
+
+
+def test_engine_wrap_command_validates_compressor_before_exec(tmp_path: Path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    cfg = load_config(state_dir=tmp_path / "state", cli_roots=[root])
+    eng = Engine(cfg, use_keychain=False, master_key=b"\x14" * 32)
+    with patch("tokdsl.engine.subprocess.run") as mock_run:
+        with pytest.raises(ValueError, match="Unknown compressor"):
+            eng.wrap_command([sys.executable, "-c", "print('hi')"], compressor="bogus")
+    mock_run.assert_not_called()
+

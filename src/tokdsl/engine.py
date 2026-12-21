@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -23,6 +23,7 @@ from tokdsl.parser import Directive, ParseError, expand_defs, parse_script
 from tokdsl.session import SessionStore
 from tokdsl.vault import UnknownAliasError, Vault, load_or_create_master_key
 
+_LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
 _DEFAULT_MACROS_PATH = Path(__file__).resolve().parents[2] / "spec" / "macros.toml"
 _DEFAULT_WRAP_TIMEOUT = 30
 _SINK_DENIAL_MARKERS: tuple[str, ...] = (
@@ -62,6 +63,15 @@ def _parse_pos_int(raw: str, label: str) -> int:
     return val
 
 
+def _split_lines_strict(text: str) -> list[str]:
+    if not text:
+        return []
+    lines = _LINE_BREAK_RE.split(text)
+    if text.endswith(("\r\n", "\n", "\r")):
+        lines.pop()
+    return lines
+
+
 def _join_outputs(outputs: list[str]) -> str:
     if not outputs:
         return ""
@@ -92,11 +102,8 @@ class Engine:
         master_key: bytes | None = None,
     ) -> None:
         self.config = config
-        _ensure_private_dir(config.config_dir, "Config")
-        _ensure_private_dir(config.state_dir, "State")
-        if config.state_dir.is_symlink():
-            raise PermissionError(f"State directory must not be a symlink: {config.state_dir}")
-        os.chmod(config.state_dir, 0o700)
+        _ensure_private_dir(config.config_dir, "Config", chmod_existing=True)
+        _ensure_private_dir(config.state_dir, "State", chmod_existing=True)
 
         if master_key is not None:
             key = master_key
@@ -267,7 +274,7 @@ class Engine:
                     out_text=out,
                 )
                 return out
-            content = session.get_slice(slice_id, start=start, end=end)
+            content = session.get_slice(slice_id)
             if content is None:
                 out = f"err bad_ref {self.masker.scrub_output(slice_id)}"
                 self._audit_entry(
@@ -281,7 +288,8 @@ class Engine:
                     out_text=out,
                 )
                 return out
-            scrubbed = self.masker.scrub_output(content)
+            scrubbed_full = self.masker.scrub_output(content)
+            scrubbed = "\n".join(_split_lines_strict(scrubbed_full)[start - 1 : end])
             self._audit_entry(
                 session_id=session_id,
                 tool=tool_name,
@@ -537,6 +545,7 @@ class Engine:
             raise ValueError("argv must be a non-empty list of strings")
         if any("\x00" in part for part in argv):
             raise ValueError("argv must not contain null bytes")
+        compress_output("", compressor)
 
         session = SessionStore(
             self.config.session_dir,

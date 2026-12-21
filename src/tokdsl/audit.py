@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-def _ensure_private_dir(directory: Path, label: str) -> None:
+def _ensure_private_dir(directory: Path, label: str, *, chmod_existing: bool = False) -> None:
     """Create missing directories with mode 0o700 while refusing symlinks."""
     if directory.is_symlink():
         raise PermissionError(f"{label} directory must not be a symlink: {directory}")
@@ -28,6 +28,20 @@ def _ensure_private_dir(directory: Path, label: str) -> None:
     for target in reversed(missing):
         target.mkdir(mode=0o700, exist_ok=True)
         os.chmod(target, 0o700)
+    if chmod_existing:
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            fd = os.open(directory, dir_flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(
+                    f"{label} directory must not be a symlink: {directory}"
+                ) from exc
+            raise
+        try:
+            os.fchmod(fd, 0o700)
+        finally:
+            os.close(fd)
 
 
 class AuditLogger:
