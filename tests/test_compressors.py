@@ -320,13 +320,73 @@ def test_compress_test_jest_cargo_go(tmp_path: Path):
     assert "FAIL\tgithub.com/org/app\t0.011s" in out_go
 
 
+def test_compress_test_go_multipackage_drops_passing_after_failure(tmp_path: Path):
+    s = SessionStore(tmp_path / "sess", "s_go_mp")
+    raw = (
+        "=== RUN   TestFail1\n"
+        "    pkg1_test.go:11: boom\n"
+        "--- FAIL: TestFail1 (0.01s)\n"
+        "FAIL\n"
+        "FAIL\tgithub.com/org/pkg1\t0.011s\n"
+        "=== RUN   TestOk2\n"
+        "    pkg2_test.go:7: noisy pass log 2\n"
+        "--- PASS: TestOk2 (0.00s)\n"
+        "PASS\n"
+        "ok\tgithub.com/org/pkg2\t0.004s\n"
+    )
+    out = compress_output(raw, "test", session=s)
+    assert "pkg1_test.go:11: boom" in out
+    assert "--- FAIL: TestFail1" in out
+    assert "FAIL\tgithub.com/org/pkg1\t0.011s" in out
+    assert "TestOk2" not in out
+    assert "noisy pass log 2" not in out
+    assert "ok\tgithub.com/org/pkg2\t0.004s" in out
+    assert "slice:" in out
+    archived = s.get_slice("a")
+    assert "TestOk2" in archived
+    assert "noisy pass log 2" in archived
+
+
+def test_compress_traceback_folds_root_before_lib_detection(tmp_path: Path):
+    s = SessionStore(tmp_path / "sess", "s_venv_root")
+    tb = (
+        "Traceback (most recent call last):\n"
+        '  File "/tmp/venv/myrepo/src/app.py", line 15, in run\n'
+        "    parse()\n"
+        '  File "/tmp/venv/myrepo/.venv/lib/python3.12/site-packages/jwt/api.py", line 210, in decode\n'
+        "    return self._decode()\n"
+        '  File "/home/dev/.pyenv/versions/3.12.4/lib/python3.12/json/__init__.py", line 346, in loads\n'
+        "    return _default_decoder.decode(s)\n"
+        "ValueError: bad token\n"
+    )
+    out = compress_output(tb, "traceback", session=s, trusted_roots=(Path("/tmp/venv/myrepo"),))
+    assert "src/app.py:15 in run" in out
+    assert "2 lib frames -> slice:a" in out
+    assert "ValueError: bad token" in out
+    archived = s.get_slice("a")
+    assert "jwt/api.py" in archived
+    assert ".pyenv/versions/" in archived
+
+    js_tb = (
+        "Error: fail\n"
+        "    at handler (file:///tmp/venv/myrepo/src/web.ts:10:2)\n"
+        "    at run (/tmp/venv/myrepo/node_modules/pkg/index.js:4:1)\n"
+    )
+    out_js = compress_output(js_tb, "traceback", session=s, trusted_roots=(Path("/tmp/venv/myrepo"),))
+    assert "at handler (file:///tmp/venv/myrepo/src/web.ts:10:2)" in out_js
+    assert "1 lib frame -> slice:b" in out_js
+    assert "node_modules/pkg/index.js" in s.get_slice("b")
+
+
 def test_compress_build_groups_errors_by_file_and_strips_progress(tmp_path: Path):
     s = SessionStore(tmp_path / "sess", "s_build")
     raw = (
         "   Compiling serde v1.0.200\n"
         "transforming (42) src/index.ts\n"
         "/repo/src/app.ts(12,5): error TS2322: Type 'string' is not assignable to 'number'.\n"
+        "    Type 'string' has no property 'foo'.\n"
         "/repo/src/util.py:8:1: E501 line too long\n"
+        "  ^\n"
         "/repo/src/app.ts(19,3): error TS2304: Cannot find name 'foo'.\n"
         "/repo2/other.py:4: error: keep full path\n"
         "Found 4 errors.\n"
@@ -334,11 +394,17 @@ def test_compress_build_groups_errors_by_file_and_strips_progress(tmp_path: Path
     out = compress_output(raw, "build", session=s, trusted_roots=(Path("/repo"),))
     assert "Compiling serde" not in out
     assert "transforming (42)" not in out
-    assert "src/app.ts:\n  12:5: error TS2322:" in out
-    assert "  19:3: error TS2304:" in out
-    assert "src/util.py:\n  8:1: E501 line too long" in out
+    assert (
+        "src/app.ts:\n"
+        "  12:5: error TS2322: Type 'string' is not assignable to 'number'.\n"
+        "      Type 'string' has no property 'foo'.\n"
+        "  19:3: error TS2304: Cannot find name 'foo'."
+    ) in out
+    assert "src/util.py:\n  8:1: E501 line too long\n    ^" in out
     assert "/repo2/other.py:\n  4: error: keep full path" in out
     assert "Found 4 errors." in out
+    assert out.index("Type 'string' has no property 'foo'.") < out.index("Found 4 errors.")
+    assert out.index("    ^") < out.index("Found 4 errors.")
     assert "2 lines -> slice:a" in out
     assert "Compiling serde" in s.get_slice("a")
 
@@ -359,6 +425,12 @@ def test_compress_status_ok_line_aliases_and_unknown(tmp_path: Path):
     assert multi.startswith("ok line1 [full -> slice:")
     assert "\n" not in multi
     assert s.get_slice("a") == "line1\nline2"
+    assert compress_output("line1\nline2\n", "ok_line", exit_code=0) == "ok line1 [+1 line omitted]"
+    assert (
+        compress_output("line1\nline2\nline3\n", "ok_line", exit_code=0)
+        == "ok line1 [+2 lines omitted]"
+    )
+    assert compress_output("y" * 150, "ok_line", exit_code=0).endswith("... [truncated]")
 
     err = compress_output("\x1b[31mboom\x1b[0m\n\x1b[31mboom\x1b[0m\n", "ok_line", exit_code=2)
     assert err == "err 2 boom [x2]"
@@ -368,6 +440,7 @@ def test_compress_status_ok_line_aliases_and_unknown(tmp_path: Path):
     assert long_err.startswith("err 1 ")
     assert "[full -> slice:" in long_err
     assert len(long_err) < 300
+    assert compress_output("x" * 300, "ok_line", exit_code=1).endswith("... [truncated]")
 
     # Aliases matching spec/macros.toml
     log_raw = "\x1b[33m2026-12-21T15:00:53.412Z hi\x1b[0m\n" * 2

@@ -37,7 +37,7 @@ _LIB_PATH_SUBSTRINGS: tuple[str, ...] = (
     "/node_modules/",
     "/__pypackages__/",
     "/conda/envs/",
-    "/pyenv/versions/",
+    "/.pyenv/versions/",
     "\\.venv\\",
     "\\site-packages\\",
     "\\node_modules\\",
@@ -46,6 +46,7 @@ _LIB_PATH_PREFIXES: tuple[str, ...] = (
     ".venv/",
     "venv/",
     "node_modules/",
+    ".pyenv/versions/",
     "<frozen ",
     "node:",
     "internal/",
@@ -78,6 +79,7 @@ _CARGO_SUMMARY_RE = re.compile(r"^\s*test result:\s+")
 _GO_RUN_RE = re.compile(r"^\s*=== RUN\s+")
 _GO_PASS_RE = re.compile(r"^\s*---\s+PASS:\s+")
 _GO_FAIL_RE = re.compile(r"^\s*---\s+FAIL:\s+")
+_GO_SUMMARY_RE = re.compile(r"^(?:(?:ok|FAIL)\t\S+|(?:PASS|FAIL)\s*$)")
 
 _BUILD_TSC_RE = re.compile(
     r"^(?P<file>[^\s()]+)\((?P<line>\d+),(?P<col>\d+)\):\s*(?P<rest>(?:error|warning)\b.*)$"
@@ -333,15 +335,16 @@ def _compress_traceback(
             path = py_match.group("path")
             lineno = py_match.group("line")
             fn = py_match.group("fn")
+            folded = _fold_roots(path, roots)
+            check_path = _fold_roots(path.removeprefix("file://"), roots)
             in_py_frame = True
-            if _is_lib_frame(path):
+            if _is_lib_frame(check_path):
                 py_frame_is_lib = True
                 lib_lines.append(line)
                 lib_count += 1
             else:
                 _flush_lib()
                 py_frame_is_lib = False
-                folded = _fold_roots(path, roots)
                 suffix = f" in {fn}" if fn else ""
                 out.append(f"  {folded}:{lineno}{suffix}")
             continue
@@ -359,7 +362,8 @@ def _compress_traceback(
         js_match = _JS_FRAME_PAREN_RE.match(line)
         if js_match is not None:
             path = js_match.group("path")
-            if _is_lib_frame(path):
+            check_path = _fold_roots(path.removeprefix("file://"), roots)
+            if _is_lib_frame(check_path):
                 lib_lines.append(line)
                 lib_count += 1
             else:
@@ -372,7 +376,8 @@ def _compress_traceback(
         js_bare = _JS_FRAME_BARE_RE.match(line)
         if js_bare is not None:
             path = js_bare.group("path")
-            if _is_lib_frame(path):
+            check_path = _fold_roots(path.removeprefix("file://"), roots)
+            if _is_lib_frame(check_path):
                 lib_lines.append(line)
                 lib_count += 1
             else:
@@ -415,9 +420,36 @@ def _compress_test(
             out.append(_fold_roots(line, roots))
             continue
 
+        if _GO_SUMMARY_RE.match(line):
+            in_jest_failure = False
+            if go_buffer is not None:
+                out.extend(_fold_roots(item, roots) for item in go_buffer)
+                go_buffer = None
+            out.append(_fold_roots(line, roots))
+            continue
+
         if _JEST_SUMMARY_RE.match(line):
             in_jest_failure = False
             out.append(_fold_roots(line, roots))
+            continue
+
+        if _GO_RUN_RE.match(line):
+            in_jest_failure = False
+            if go_buffer is not None:
+                out.extend(_fold_roots(item, roots) for item in go_buffer)
+            go_buffer = [line]
+            continue
+
+        if go_buffer is not None:
+            go_buffer.append(line)
+            if _GO_PASS_RE.match(line):
+                omitted.extend(go_buffer)
+                go_buffer = None
+                continue
+            if _GO_FAIL_RE.match(line) or line.startswith("panic:"):
+                out.extend(_fold_roots(item, roots) for item in go_buffer)
+                go_buffer = None
+                continue
             continue
 
         if _PYTEST_FAIL_SECTION_RE.match(line):
@@ -445,24 +477,6 @@ def _compress_test(
                 omitted.append(line)
             else:
                 out.append(_fold_roots(line, roots))
-            continue
-
-        if _GO_RUN_RE.match(line):
-            if go_buffer is not None:
-                out.extend(_fold_roots(item, roots) for item in go_buffer)
-            go_buffer = [line]
-            continue
-
-        if go_buffer is not None:
-            go_buffer.append(line)
-            if _GO_PASS_RE.match(line):
-                omitted.extend(go_buffer)
-                go_buffer = None
-                continue
-            if _GO_FAIL_RE.match(line) or line.startswith("panic:"):
-                out.extend(_fold_roots(item, roots) for item in go_buffer)
-                go_buffer = None
-                continue
             continue
 
         if (
@@ -497,6 +511,7 @@ def _compress_build(
     grouped: dict[str, list[str]] = {}
     other_lines: list[str] = []
     omitted: list[str] = []
+    last_file_key: str | None = None
 
     for line in lines:
         tsc_match = _BUILD_TSC_RE.match(line)
@@ -505,6 +520,7 @@ def _compress_build(
             loc = f"{tsc_match.group('line')}:{tsc_match.group('col')}"
             rest = _fold_roots(tsc_match.group("rest"), roots)
             grouped.setdefault(file_key, []).append(f"  {loc}: {rest}")
+            last_file_key = file_key
             continue
 
         colon_match = _BUILD_COLON_RE.match(line)
@@ -514,14 +530,22 @@ def _compress_build(
             loc = f"{colon_match.group('line')}:{col}" if col else colon_match.group("line")
             rest = _fold_roots(colon_match.group("rest"), roots)
             grouped.setdefault(file_key, []).append(f"  {loc}: {rest}")
+            last_file_key = file_key
             continue
 
         if _BUILD_NOISE_RE.match(line) and not _BUILD_KEEP_GUARD_RE.search(line):
+            last_file_key = None
             omitted.append(line)
             continue
 
         if line.strip():
-            other_lines.append(_fold_timestamps(_fold_roots(line, roots)))
+            if last_file_key is not None and line.startswith((" ", "\t")):
+                grouped[last_file_key].append(f"  {_fold_roots(line, roots)}")
+            else:
+                last_file_key = None
+                other_lines.append(_fold_timestamps(_fold_roots(line, roots)))
+        else:
+            last_file_key = None
 
     out: list[str] = []
     for file_key, entries in grouped.items():
@@ -562,8 +586,15 @@ def _compress_ok_line(
         if len(first) > _OK_LINE_MAX_CHARS:
             first = first[: _OK_LINE_MAX_CHARS - 3] + "..."
         result = first if first == "ok" or first.startswith("ok ") else f"ok {first}"
-        if truncated and session is not None:
-            result = f"{result} {_slice_marker('full', session, raw)}"
+        if truncated:
+            if session is not None:
+                result = f"{result} {_slice_marker('full', session, raw)}"
+            elif len(lines) > 1:
+                extra = len(lines) - 1
+                noun = "line" if extra == 1 else "lines"
+                result = f"{result} [+{extra} {noun} omitted]"
+            else:
+                result = f"{result} [truncated]"
         return result
 
     if not lines:
@@ -573,6 +604,7 @@ def _compress_ok_line(
         summary = summary[: _ERR_LINE_MAX_CHARS - 3] + "..."
         if session is not None:
             return f"err {exit_code} {summary} {_slice_marker('full', session, raw)}"
+        return f"err {exit_code} {summary} [truncated]"
     return f"err {exit_code} {summary}"
 
 
