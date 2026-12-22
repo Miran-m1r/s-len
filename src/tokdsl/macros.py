@@ -30,7 +30,7 @@ PATCH_REPLACE_MARKER = "===REPLACE"
 PATCH_END_MARKER = ">>>END"
 
 _BINARY_SNIFF_BYTES = 8192
-_TREE_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__"})
+_TREE_SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"})
 _TREE_MAX_DEPTH = 4
 _TREE_MAX_ENTRIES = 500
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})

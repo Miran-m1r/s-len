@@ -1,0 +1,7 @@
+NAMESPACE   NAME                                  READY   STATUS    RESTARTS   AGE   NODE
+default     api-server-7d9c8f4b5-xk2p9            1/1     Running   0          14d   node-pool-a-1
+default     api-server-7d9c8f4b5-mn4q2            1/1     Running   0          14d   node-pool-a-2
+default     worker-queue-6b8a7c3d2-lp9r1          1/1     Running   2          5d    node-pool-b-1
+default     worker-queue-6b8a7c3d2-qt7w8          0/1     CrashLoop 12         2h    node-pool-b-2
+kube-system coredns-5d78c9869d-a1b2c              1/1     Running   0          45d   node-pool-sys
+kube-system metrics-server-68c94b768f-z9y8x       1/1     Running   0          45d   node-pool-sys

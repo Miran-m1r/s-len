@@ -1,0 +1,14 @@
+Collecting requests>=2.31
+  Downloading requests-2.32.3-py3-none-any.whl (64 kB)
+  Using cached charset_normalizer-3.3.2-cp312-cp312-macosx_14_0_arm64.whl (197 kB)
+Collecting urllib3<3,>=1.21.1
+  Using cached urllib3-2.2.2-py3-none-any.whl (121 kB)
+Collecting certifi>=2017.4.17
+  Downloading certifi-2024.7.4-py3-none-any.whl (162 kB)
+Requirement already satisfied: idna>=2.5 in ./.venv/lib/python3.12/site-packages (from requests>=2.31) (3.7)
+Preparing metadata (pyproject.toml): finished with status 'done'
+Building wheel for myapp (pyproject.toml): finished with status 'done'
+Created wheel for myapp: filename=myapp-0.2.0-py3-none-any.whl size=12345 sha256=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+Stored in directory: /Users/dev/Library/Caches/pip/wheels/ab/cd/ef
+Installing collected packages: certifi, urllib3, requests, myapp
+Successfully installed certifi-2024.7.4 myapp-0.2.0 requests-2.32.3 urllib3-2.2.2

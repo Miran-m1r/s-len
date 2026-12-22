@@ -1,0 +1,33 @@
+Request ID: req-550e8400-e29b-41d4-a716-446655440000
+Duration: 423ms
+========================================
+2026-12-22T10:00:01.123Z Checking workspace /Users/dev/repo
+2026-12-22T10:00:02.456Z Checking workspace /Users/dev/repo
+2026-12-22T10:00:03.789Z Checking workspace /Users/dev/repo
+2026-12-22T10:00:04.000Z Secret loaded: OPENAI_API_KEY=sk-proj-fakeCompactTestSecret99999
+
+```pytest
+============================= test session starts ==============================
+platform darwin -- Python 3.12.4, pytest-7.4.4
+collected 10 items
+tests/test_a.py::test_one PASSED [ 10%]
+tests/test_a.py::test_two PASSED [ 20%]
+=================================== FAILURES ===================================
+________________________________ test_add_basic ________________________________
+    assert add(2, 3) == 5
+E   assert -1 == 5
+=========================== short test summary info ============================
+FAILED tests/test_a.py::test_add_basic - assert -1 == 5
+========================= 1 failed, 9 passed in 0.12s ==========================
+```
+
+```json
+[
+  { "id": 1, "name": "alice", "status": "ok" },
+  { "id": 2, "name": "bob", "status": "ok" },
+  { "id": 3, "name": "carol", "status": "err" },
+  { "id": 4, "name": "dave", "status": "ok" }
+]
+```
+
+Decision: fix src/calc.py:12 and preserve @a and err need_t2 rule.

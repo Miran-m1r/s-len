@@ -516,7 +516,7 @@ domain = "raw"
 summary = "Run allowlisted command with shell=False (non-allowlisted=T2)"
 handler = "raw_run"
 risk_tier = "T0"
-output_compressor = "raw"
+output_compressor = "auto"
 allowed_unmask_sinks = []
 core = false
 args = [

@@ -1,0 +1,5 @@
+src/auth/login.py:12:5: E501 Line too long (104 > 88 characters)
+src/auth/login.py:24:10: error: Incompatible return value type (got "str", expected "bool")  [return-value]
+src/auth/token.py:8:1: F401 'os' imported but unused
+src/auth/token.py:19:12: error: Argument 1 to "verify" has incompatible type "None"; expected "str"  [arg-type]
+Found 4 errors in 2 files (checked 18 source files)

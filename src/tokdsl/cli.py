@@ -103,6 +103,34 @@ def _cmd_mask(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_compact(args: argparse.Namespace) -> int:
+    _validate_session_id(args.session)
+    text = sys.stdin.read()
+    engine = _build_engine(args)
+    compacted = engine.compact(
+        text,
+        session_id=args.session,
+        max_section_lines=args.max_lines,
+    )
+    if args.stats:
+        from tokdsl.tokenizer_bench import load_scorers
+
+        scorers = load_scorers(use_hf=False)
+        parts: list[str] = []
+        for name in ("o200k_base", "ctok_4.7"):
+            fn = scorers.get(name)
+            if fn is None:
+                continue
+            r_tok = fn(text)
+            c_tok = fn(compacted)
+            pct = ((r_tok - c_tok) / r_tok * 100.0) if r_tok > 0 else 0.0
+            parts.append(f"{name}: {r_tok} -> {c_tok} ({-pct:+.1f}%)")
+        if parts:
+            print("compact " + " | ".join(parts), file=sys.stderr)
+    _write_line_output(compacted)
+    return 0
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     if args.tail <= 0:
         print("--tail must be a positive integer", file=sys.stderr)
@@ -184,10 +212,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exec.set_defaults(func=_cmd_exec)
 
     p_wrap = sub.add_parser("wrap", help="Run command with scrubbing and compression")
-    p_wrap.add_argument("--compressor", default="dedup", metavar="NAME")
+    p_wrap.add_argument("--compressor", default="auto", metavar="NAME")
     _add_config_args(p_wrap, with_roots=True, with_session=True, default_session="default")
     p_wrap.add_argument("cmd", nargs=argparse.REMAINDER, help="Command after --")
     p_wrap.set_defaults(func=_cmd_wrap)
+
+    p_compact = sub.add_parser(
+        "compact",
+        help="Deterministically compact long transcripts/tool logs read from stdin",
+    )
+    p_compact.add_argument("--max-lines", type=int, default=40, metavar="N")
+    p_compact.add_argument("--stats", action="store_true", help="Print token stats to stderr")
+    _add_config_args(p_compact, with_roots=True, with_session=True, default_session="default")
+    p_compact.set_defaults(func=_cmd_compact)
 
     p_mask = sub.add_parser("mask", help="Mask secrets read from stdin")
     p_mask.add_argument("--source", default=None, metavar="PATH")

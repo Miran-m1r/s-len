@@ -67,11 +67,23 @@ s-len exec --t2 --root /path/to/your-repo 'del tmp_old.txt'
 s-len reset --session dev1
 ```
 
-Wrap an arbitrary noisy command through the masker, leak scrubber, and compressor:
+Wrap an arbitrary noisy command through the masker, leak scrubber, and universal `auto` compressor (default in v0.2):
 
 ```bash
+# Auto-detects diff, pytest, traceback, docker, kubectl, pip/npm, ls -la, tables, JSON, and logs
+s-len wrap --root /path/to/your-repo -- docker logs myapp
+s-len wrap --root /path/to/your-repo -- kubectl get pods -A
+s-len wrap --root /path/to/your-repo -- pip install -r requirements.txt
+
+# Or force a specific compressor
 s-len wrap --root /path/to/your-repo --compressor test -- pytest -q
 s-len wrap --root /path/to/your-repo --compressor diff -- git diff
+```
+
+Compact a long agent transcript or tool log deterministically (preserving `$xx` aliases, `@a` defs, `err ` codes, `file:line`, and `slice:<id>` markers):
+
+```bash
+s-len compact --root /path/to/your-repo --session dev1 --stats < transcript.txt
 ```
 
 Mask sensitive text from stdin without executing a macro:

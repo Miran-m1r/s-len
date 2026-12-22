@@ -1,0 +1,10 @@
+[
+  { "id": 1, "name": "alice", "role": "admin", "active": true },
+  { "id": 2, "name": "bob", "role": "editor", "active": true },
+  { "id": 3, "name": "carol", "role": "viewer", "active": false },
+  { "id": 4, "name": "dave", "role": "editor", "active": true },
+  { "id": 5, "name": "eve", "role": "viewer", "active": true },
+  { "id": 6, "name": "frank", "role": "viewer", "active": false },
+  { "id": 7, "name": "grace", "role": "admin", "active": true },
+  { "id": 8, "name": "heidi", "role": "editor", "active": true }
+]

@@ -1,0 +1,9 @@
+total 128
+drwxr-xr-x@ 12 dev  staff   384 Dec 22 10:00 .
+drwxr-xr-x@  8 dev  staff   256 Dec 22 09:58 ..
+-rw-r--r--@  1 dev  staff  4096 Dec 22 09:55 README.md
+-rw-r--r--@  1 dev  staff  2048 Dec 22 09:55 pyproject.toml
+drwxr-xr-x@  4 dev  staff   128 Dec 22 09:50 src
+drwxr-xr-x@  6 dev  staff   192 Dec 22 09:52 tests
+lrwxr-xr-x@  1 dev  staff    14 Dec 22 09:51 latest -> src/current.py
+-rw-r--r--@  1 dev  staff  1024 Dec 22 09:49 config.toml

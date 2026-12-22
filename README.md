@@ -33,6 +33,8 @@ S-len intentionally targets **commands, structured outputs, repeated paths (`@a`
   - `T2`: destructive, external, or sensitive ops (`del`, `push`, `cb` clipboard read, out-of-root access, non-allowlisted HTTP/apps). The `x` tool hard-refuses `T2` with `err need_t2 (ask user before x2)`; only `x2` executes approved `T2`.
 - **Single-key deterministic privacy vault:** HKDF-SHA256 subkeys, HMAC-SHA256 letter-only aliases (anti-`split_digits`), AES-256-GCM SQLite vault, smart `.env` masking with template exemptions, unknown-alias rejection on `.env` writes/patches, and sink-restricted unmasking.
 - **Zero-dependency stdio MCP server:** Exposes exactly 3 minimal tools: `x(s)`, `x2(s)`, and `h(topic?)`.
+- **Universal `auto` compressor (v0.2):** `s-len wrap` and `raw.run` automatically detect and compress `git diff`, test suites (with long `pytest` banner stripping), tracebacks, compiler/linter diagnostics (`mypy`/`ruff`/`tsc`/`eslint`/`rustc`), package installs (`pip`/`npm`/`cargo`), containers (`docker`/`kubectl`), `ls -la` listings, CLI/SQL tables, uniform `JSON` arrays, and generic verbose logs (ANSI, timestamps, UUIDs, long hex digests, `[xN]` dedup, and lossless `slice:<id>` archiving).
+- **Zero-API-cost context compaction (`s-len compact`, v0.2):** Deterministically compacts long agent transcripts and tool logs while preserving opaque `$xx` secret aliases, `@a` session defs, `err ` codes, `file:line` references, and `slice:<id>` markers.
 - **Redacted JSONL audit log:** Every call is logged with `0600` permissions and scrubbed arguments/output.
 
 ---
@@ -79,6 +81,25 @@ Tested live via OpenAI function-calling against real sandbox repos (100% synthet
 
 Overall: **16/32 (50%) → 29/32 (90.6%)** with zero leaks and zero unapproved destructive executions across all runs.
 
+### 3. Universal `auto` & Context Compaction (v0.2)
+
+Measured offline on realistic developer command outputs (`tests/fixtures/`):
+
+| Output type | `o200k_base` (raw → cmp) | `ctok_4.7` (raw → cmp) | Savings (`o200k`) |
+| --- | ---: | ---: | ---: |
+| `pip_install.txt` | 326 → 40 | 475 → 56 | **-87.7%** |
+| `pytest_output.txt` | 1534 → 270 | 2145 → 431 | **-82.4%** |
+| `node_stack.txt` | 231 → 50 | 409 → 87 | **-78.4%** |
+| `python_traceback.txt` | 369 → 86 | 565 → 135 | **-76.7%** |
+| `ls_la.txt` | 214 → 50 | 290 → 68 | **-76.6%** |
+| `docker_logs.txt` | 430 → 101 | 578 → 156 | **-76.5%** |
+| `jest_build.txt` | 480 → 169 | 630 → 260 | **-64.8%** |
+| `json_users.json` | 207 → 91 | 231 → 127 | **-56.0%** |
+| `transcript (compact)` | 395 → 208 | 548 → 325 | **-47.3%** |
+| `sample.diff` | 907 → 553 | 1547 → 952 | **-39.0%** |
+| `kubectl_get.txt` | 261 → 221 | 301 → 283 | **-15.3%** |
+| `ruff_mypy.txt` | 117 → 115 | 167 → 155 | **-1.7%** |
+
 ---
 
 ## Documentation
@@ -101,15 +122,13 @@ spec/tokens.json        Cross-tokenizer opcode & alias matrix
 spec/macros.toml        Declarative argv macro definitions
 spec/config.example.toml Example user config
 src/tokdsl/             Core runtime (engine, parser, vault, masker, macros, compressors, audit, mcp_server, cli, benchmark)
-tests/                  130 unit, integration, safety, and benchmark-gate tests
+tests/                  137 unit, integration, safety, and benchmark-gate tests
 ```
 
 ---
 
-## Roadmap (v0.2)
+## Roadmap (v0.3+)
 
-- **Universal command compression:** Expand compressors beyond `git diff`, tracebacks, and test runners to cover virtually all common developer commands (`docker`, `kubectl`, `ls`/`tree`/`find`, `npm`/`pip`/`cargo`/`go` installs and builds, compiler/linter outputs `tsc`/`rustc`/`ruff`/`eslint`, `git` subcommands `show`/`blame`/`branch`/`stash`, JSON/HTTP responses, tables, and a stronger adaptive generic compressor for arbitrary `run` output).
-- **Context compaction mode:** Compact long agent-to-agent handoffs, tool history, and session memory without sacrificing factual fidelity or secret aliases.
-- **Directory skip list & speed:** Skip `.venv`, `venv`, `dist`, `build` in `fs.tree`/`fs.grep` by default.
 - **Cross-platform adapters:** Linux and Windows OS adapters alongside macOS.
 - **Wheel packaging:** Switch repo-relative `spec/`/`SKILL.md` lookups to `importlib.resources`.
+- **Stronger `net.http` & `wc` hardening:** Optional custom header policy, strict safe-flag allowlists for GNU `wc`, and generic `allowed_unmask_sinks` dispatcher enforcement.

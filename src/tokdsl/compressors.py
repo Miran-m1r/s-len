@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sysconfig
 from pathlib import Path
@@ -13,6 +14,46 @@ _LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
 _ISO_TS_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b"
 )
+_SPACE_TS_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?\b"
+)
+_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_LONG_HEX_RE = re.compile(r"\b(?:sha256:)?[0-9a-f]{32,64}\b")
+_PYTEST_LONG_BANNER_RE = re.compile(r"^[=_]{5,}\s*(.+?)\s*[=_]{5,}$")
+_LS_LINE_RE = re.compile(
+    r"^(?P<mode>[dlcbps-][rwxstST-]{9}[@+]?)\s+\d+\s+\S+\s+\S+\s+(?P<size>\d+[KMGT]?)\s+"
+    r"(?P<date>[A-Z][a-z]{2}\s+\d{1,2}\s+[\d:]+)\s+(?P<name>.+)$"
+)
+_DIAG_LINE_RE = re.compile(
+    r"^(?P<file>[^\s:()]+(?:\.[A-Za-z0-9]+)?)(?::(?P<line>\d+)(?::(?P<col>\d+))?|\((?P<tline>\d+),(?P<tcol>\d+)\)):\s*(?P<rest>.+)$"
+)
+_DIAG_SUMMARY_RE = re.compile(r"^(?:Found \d+ error|All checks passed|Success: no issues found)")
+_PKG_NOISE_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:Collecting|Downloading|Downloaded|Using cached|Requirement already satisfied|"
+    r"Installing collected packages|Preparing metadata|Building wheel|Created wheel|"
+    r"Stored in directory|Getting requirements to build|Running setup\.py|"
+    r"Compiling|Checking|Blocking|Fresh|Fetching|Resolving|Extracting|Linking)\b"
+    r"|(?:npm (?:WARN|notice)|added \d+ packages|up to date in|found 0 vulnerabilities|"
+    r"Run `npm audit`|Progress:|Packages:|Done in \d)\b"
+    r"|━+|\d+%\|"
+    r")"
+)
+_CONTAINER_NOISE_RE = re.compile(
+    r"^\s*(?:"
+    r"Step \d+/\d+ :|---> |Sending build context to Docker daemon|"
+    r"#\d+ \[|CACHED$|exporting to image|exporting layers|writing image sha256:|"
+    r"naming to |resolve image config|DONE \d+\.\d+s|\[stage-\d"
+    r")"
+)
+_TABLE_BORDER_RE = re.compile(r"^\s*[+|][-+|=[ ]{3,}[+|]\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*-{5,}\s*$")
+_AUTO_MAX_LINES = 60
+_AUTO_HEAD_LINES = 20
+_AUTO_TAIL_LINES = 10
+_JSON_MAX_ROWS = 20
 
 _DIFF_HEADER_RE = re.compile(
     r'^diff --git (?:"(a/[^"]+)"|(a/\S+))\s+(?:"(b/[^"]+)"|(b/\S+))\s*$'
@@ -143,7 +184,286 @@ def _fold_roots(text: str, roots: tuple[str, ...]) -> str:
 
 
 def _fold_timestamps(text: str) -> str:
-    return _ISO_TS_RE.sub(r"\1", text)
+    return _SPACE_TS_RE.sub(r"\1", _ISO_TS_RE.sub(r"\1", text))
+
+
+def _fold_ids(text: str) -> str:
+    """Fold UUIDs and 32-64 char hex digests (e.g. sha256) without touching `$xx` aliases."""
+    return _LONG_HEX_RE.sub("<hex>", _UUID_RE.sub("<uuid>", text))
+
+
+def _fold_pytest_banners(text: str) -> str:
+    out: list[str] = []
+    for line in _split_lines(text):
+        m = _PYTEST_LONG_BANNER_RE.match(line)
+        out.append(m.group(1) if m else line)
+    return "\n".join(out)
+
+
+def _archive_middle(
+    lines: list[str],
+    *,
+    session: SessionStore | None,
+    max_lines: int = _AUTO_MAX_LINES,
+    head_n: int = _AUTO_HEAD_LINES,
+    tail_n: int = _AUTO_TAIL_LINES,
+) -> list[str]:
+    if len(lines) <= max_lines:
+        return lines
+    omitted = lines[head_n : len(lines) - tail_n]
+    noun = "line" if len(omitted) == 1 else "lines"
+    marker = _slice_marker(f"{len(omitted)} {noun}", session, "\n".join(omitted))
+    return [*lines[:head_n], marker, *lines[-tail_n:]]
+
+
+def _compress_json(raw: str, *, session: SessionStore | None) -> str | None:
+    stripped = raw.strip()
+    if not stripped or stripped[0] not in "{[":
+        return None
+    try:
+        data = json.loads(stripped)
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        return None
+
+    if (
+        isinstance(data, list)
+        and len(data) >= 3
+        and all(isinstance(item, dict) for item in data)
+    ):
+        cols = list(data[0].keys())
+        if cols and all(list(item.keys()) == cols for item in data):
+            all_rows = [json.dumps([item[c] for c in cols], separators=(",", ":"), ensure_ascii=False) for item in data]
+            header = f"cols={json.dumps(cols, separators=(',', ':'), ensure_ascii=False)} ({len(data)} rows)"
+            if len(all_rows) > _JSON_MAX_ROWS:
+                omitted = all_rows[12:-3]
+                noun = "row" if len(omitted) == 1 else "rows"
+                marker = _slice_marker(f"{len(omitted)} {noun}", session, "\n".join(omitted))
+                body = [*all_rows[:12], marker, *all_rows[-3:]]
+            else:
+                body = all_rows
+            return "\n".join([header, *body])
+
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+
+
+def _compress_listing(raw: str, *, session: SessionStore | None) -> str:
+    lines = _split_lines(raw)
+    out: list[str] = []
+    for line in lines:
+        if line.startswith("total ") and line[6:].strip().isdigit():
+            continue
+        m = _LS_LINE_RE.match(line)
+        if m is not None:
+            ftype = m.group("mode")[0]
+            prefix = "d " if ftype == "d" else ("l " if ftype == "l" else "")
+            out.append(f"{prefix}{m.group('name')} ({m.group('size')})")
+        elif line.strip():
+            out.append(line.rstrip())
+    return "\n".join(_archive_middle(out, session=session, max_lines=40, head_n=25, tail_n=10))
+
+
+def _compress_table(raw: str, *, session: SessionStore | None, roots: tuple[str, ...]) -> str:
+    lines = _split_lines(raw)
+    out: list[str] = []
+    for line in lines:
+        if _TABLE_BORDER_RE.match(line) or _TABLE_SEP_RE.match(line):
+            continue
+        if not line.strip():
+            continue
+        folded = _fold_ids(_fold_timestamps(_fold_roots(line.strip(), roots)))
+        if "|" in folded:
+            cells = [c.strip() for c in folded.strip("|").split("|")]
+            out.append(" ".join(c for c in cells if c))
+        else:
+            out.append(re.sub(r"\s{2,}", " ", folded))
+    deduped = _dedup_lines(out)
+    return "\n".join(_archive_middle(deduped, session=session, max_lines=35, head_n=20, tail_n=10))
+
+
+def _compress_package_install(
+    raw: str,
+    *,
+    session: SessionStore | None,
+    roots: tuple[str, ...],
+) -> str:
+    lines = _split_lines(raw)
+    kept: list[str] = []
+    omitted: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _PKG_NOISE_RE.match(line) and not _BUILD_KEEP_GUARD_RE.search(line):
+            omitted.append(line)
+            continue
+        kept.append(_fold_ids(_fold_timestamps(_fold_roots(stripped, roots))))
+    out = _dedup_lines(kept)
+    if omitted:
+        noun = "line" if len(omitted) == 1 else "lines"
+        out.append(_slice_marker(f"{len(omitted)} {noun}", session, "\n".join(omitted)))
+    return "\n".join(out)
+
+
+def _compress_container(
+    raw: str,
+    *,
+    session: SessionStore | None,
+    roots: tuple[str, ...],
+) -> str:
+    lines = _split_lines(raw)
+    kept: list[str] = []
+    omitted: list[str] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        if _CONTAINER_NOISE_RE.match(line) and not _BUILD_KEEP_GUARD_RE.search(line):
+            omitted.append(line)
+            continue
+        cleaned = _fold_ids(_fold_timestamps(_fold_roots(line.rstrip(), roots)))
+        kept.append(cleaned)
+    out = _archive_middle(_dedup_lines(kept), session=session, max_lines=50, head_n=20, tail_n=10)
+    if omitted:
+        noun = "line" if len(omitted) == 1 else "lines"
+        out.append(_slice_marker(f"{len(omitted)} {noun}", session, "\n".join(omitted)))
+    return "\n".join(out)
+
+
+def _compress_diagnostics(
+    raw: str,
+    *,
+    session: SessionStore | None,
+    roots: tuple[str, ...],
+) -> str:
+    lines = _split_lines(raw)
+    grouped: dict[str, list[str]] = {}
+    tail: list[str] = []
+    omitted: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped in ("|", "^", "~") or re.fullmatch(r"[\s|^~]+", stripped):
+            omitted.append(line)
+            continue
+        m = _DIAG_LINE_RE.match(line)
+        if m is not None and not _DIAG_SUMMARY_RE.match(line):
+            path = _fold_roots(m.group("file"), roots)
+            lineno = m.group("line") or m.group("tline")
+            col = m.group("col") or m.group("tcol")
+            loc = f"{lineno}:{col}" if col else lineno
+            grouped.setdefault(path, []).append(f"  {loc}: {m.group('rest').strip()}")
+            continue
+        tail.append(_fold_ids(_fold_timestamps(_fold_roots(stripped, roots))))
+    out: list[str] = []
+    for path, entries in grouped.items():
+        out.append(f"{path}:")
+        out.extend(_dedup_lines(entries))
+    out.extend(_dedup_lines(tail))
+    if omitted:
+        noun = "line" if len(omitted) == 1 else "lines"
+        out.append(_slice_marker(f"{len(omitted)} {noun}", session, "\n".join(omitted)))
+    return "\n".join(_archive_middle(out, session=session, max_lines=60, head_n=35, tail_n=15))
+
+
+def _detect_auto_compressor(raw: str) -> str:
+    lines = _split_lines(raw)
+    non_empty = [ln for ln in lines if ln.strip()]
+    if not non_empty:
+        return "dedup"
+    joined = "\n".join(non_empty[:120])
+
+    if "diff --git " in joined or (
+        any(ln.startswith("--- ") for ln in non_empty[:40])
+        and any(ln.startswith("+++ ") for ln in non_empty[:40])
+        and any(ln.startswith("@@ ") for ln in non_empty[:60])
+    ):
+        return "diff"
+
+    stripped = raw.strip()
+    if stripped[0] in "{[":
+        try:
+            json.loads(stripped)
+            return "json"
+        except (json.JSONDecodeError, RecursionError, ValueError):
+            pass
+
+    if any(
+        _PYTEST_FAIL_SECTION_RE.match(ln)
+        or _PYTEST_SUMMARY_RE.match(ln)
+        or _CARGO_SUMMARY_RE.match(ln)
+        or _GO_RUN_RE.match(ln)
+        or _JEST_SUMMARY_RE.match(ln)
+        or ln.startswith("test session starts")
+        for ln in non_empty
+    ) or sum(1 for ln in non_empty if _PYTEST_PASS_RE.match(ln) or _CARGO_PASS_RE.match(ln)) >= 2:
+        return "test"
+
+    if "Traceback (most recent call last):" in joined or sum(
+        1 for ln in non_empty if _JS_FRAME_PAREN_RE.match(ln) or _JS_FRAME_BARE_RE.match(ln)
+    ) >= 2:
+        return "traceback"
+
+    if sum(1 for ln in non_empty if _PKG_NOISE_RE.match(ln)) >= 2:
+        return "pkg"
+
+    if (
+        sum(1 for ln in non_empty if _CONTAINER_NOISE_RE.match(ln)) >= 2
+        or non_empty[0].startswith(("CONTAINER ID", "IMAGE ID"))
+    ):
+        return "container"
+
+    if sum(1 for ln in non_empty if _LS_LINE_RE.match(ln)) >= 3:
+        return "listing"
+
+    if sum(1 for ln in non_empty if _DIAG_LINE_RE.match(ln)) >= 2 or any(
+        _DIAG_SUMMARY_RE.match(ln) for ln in non_empty
+    ):
+        return "diagnostics"
+
+    if sum(1 for ln in non_empty if _TABLE_BORDER_RE.match(ln)) >= 2 or (
+        len(non_empty) >= 3
+        and sum(1 for ln in non_empty if len(re.split(r"\s{2,}|\|", ln.strip())) >= 3) >= 3
+        and (
+            non_empty[0].startswith(("NAME", "PID", "USER", "PROTO", "ID", "NAMESPACE", "+"))
+            or any(ln.count("|") >= 2 for ln in non_empty[:5])
+        )
+    ):
+        return "table"
+
+    return "dedup"
+
+
+def _compress_auto(
+    raw: str,
+    *,
+    session: SessionStore | None,
+    roots: tuple[str, ...],
+) -> str:
+    kind = _detect_auto_compressor(raw)
+    if kind == "diff":
+        return _compress_diff(raw, session=session, roots=roots)
+    if kind == "json":
+        res = _compress_json(raw, session=session)
+        if res is not None:
+            return res
+    if kind == "test":
+        return _fold_pytest_banners(_compress_test(raw, session=session, roots=roots))
+    if kind == "traceback":
+        return _compress_traceback(raw, session=session, roots=roots)
+    if kind == "pkg":
+        return _compress_package_install(raw, session=session, roots=roots)
+    if kind == "container":
+        return _compress_container(raw, session=session, roots=roots)
+    if kind == "listing":
+        return _compress_listing(raw, session=session)
+    if kind == "diagnostics":
+        return _compress_diagnostics(raw, session=session, roots=roots)
+    if kind == "table":
+        return _compress_table(raw, session=session, roots=roots)
+
+    folded = _fold_ids(_fold_timestamps(_fold_roots(raw, roots)))
+    lines = _dedup_lines(_split_lines(folded))
+    return "\n".join(_archive_middle(lines, session=session))
 
 
 def _dedup_lines(lines: list[str]) -> list[str]:
@@ -629,6 +949,21 @@ def compress_output(
         return raw
 
     roots = _normalize_roots(trusted_roots)
+    if name == "auto":
+        return _compress_auto(raw, session=session, roots=roots)
+    if name == "json":
+        res = _compress_json(raw, session=session)
+        return res if res is not None else _compress_dedup(raw, roots=roots)
+    if name == "listing":
+        return _compress_listing(raw, session=session)
+    if name == "table":
+        return _compress_table(raw, session=session, roots=roots)
+    if name == "pkg":
+        return _compress_package_install(raw, session=session, roots=roots)
+    if name == "container":
+        return _compress_container(raw, session=session, roots=roots)
+    if name == "diagnostics":
+        return _compress_diagnostics(raw, session=session, roots=roots)
     if name == "diff":
         return _compress_diff(raw, session=session, roots=roots)
     if name == "traceback":

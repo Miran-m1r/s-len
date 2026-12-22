@@ -9,6 +9,7 @@ from pathlib import Path
 import tiktoken
 
 from tokdsl.audit import AuditLogger, _ensure_private_dir
+from tokdsl.compactor import compact_context
 from tokdsl.compressors import compress_output
 from tokdsl.config import Config
 from tokdsl.macros import (
@@ -463,7 +464,7 @@ class Engine:
                 self.masker.scrub_output(result.stderr), source_path=None
             )
         raw_combined = _combine_streams(scrubbed_stdout, scrubbed_stderr)
-        if result.compressor == "raw" and not result.ok and not scrubbed_stdout and scrubbed_stderr:
+        if result.compressor in ("raw", "auto") and not result.ok and not scrubbed_stdout and scrubbed_stderr:
             compressed = f"err {result.exit_code} {scrubbed_stderr.strip()}"
         else:
             compressed = compress_output(
@@ -585,7 +586,7 @@ class Engine:
         argv: list[str],
         *,
         session_id: str = "default",
-        compressor: str = "dedup",
+        compressor: str = "auto",
     ) -> str:
         """Execute a local CLI command with shell=False, scrubbing, compression, and auditing."""
         if not argv or not all(isinstance(part, str) for part in argv):
@@ -655,6 +656,38 @@ class Engine:
             out_text=compressed,
         )
         return compressed
+
+    def compact(
+        self,
+        text: str,
+        *,
+        session_id: str = "default",
+        max_section_lines: int = 40,
+    ) -> str:
+        """Mask, scrub, and deterministically compact a long transcript or tool history."""
+        session = SessionStore(
+            self.config.session_dir,
+            session_id,
+            ttl_seconds=self.config.session_ttl_seconds,
+        )
+        safe = self.masker.mask_text(self.masker.scrub_output(text), source_path=None)
+        compacted = compact_context(
+            safe,
+            session=session,
+            trusted_roots=self.config.trusted_roots,
+            max_section_lines=max_section_lines,
+        )
+        self._audit_entry(
+            session_id=session_id,
+            tool="compact",
+            op="compact",
+            redacted_argv=(),
+            tier="T0",
+            exit_code=0,
+            raw_text=safe,
+            out_text=compacted,
+        )
+        return compacted
 
     def mask_stdin(self, text: str, *, source_path: Path | None = None) -> str:
         """Mask secrets in raw stdin text and scrub vaulted/encoded leaks."""
