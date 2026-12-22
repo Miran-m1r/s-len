@@ -1,6 +1,6 @@
 ---
-name: tokdsl
-description: Compact DSL via x/x2/h tools
+name: s-len
+description: S-len compact DSL via x/x2/h tools
 ---
 1 cmd/line, single spaces, "..." quotes, # comments. Call ops directly (NO fs/git/dev/raw prefix).
 Tools: x=default (all safe ops); x2=user-approved T2 ONLY; h=help. Never retry errors with x2.

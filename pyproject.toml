@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tokdsl"
+name = "s-len"
 version = "0.1.0"
-description = "Cross-tokenizer-optimized AI DSL with safety-gated macros and deterministic privacy masking"
+description = "S-len (Small Language): cross-tokenizer-optimized AI DSL with safety-gated macros and deterministic privacy masking"
 requires-python = ">=3.12"
 dependencies = [
     "cryptography>=42",
@@ -21,6 +21,7 @@ bench = [
 ]
 
 [project.scripts]
+s-len = "tokdsl.cli:main"
 tokdsl = "tokdsl.cli:main"
 
 [tool.setuptools.packages.find]

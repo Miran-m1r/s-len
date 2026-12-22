@@ -123,7 +123,7 @@ def test_mcp_binary_read_safe_jsonrpc(tmp_path: Path):
 def test_skill_md_within_token_budget():
     text = Path("SKILL.md").read_text()
     assert text.startswith("---\n")
-    assert "name: tokdsl" in text
+    assert "name: s-len" in text
     scorers = load_scorers(use_hf=False)
     assert scorers["o200k_base"](text) <= 400
     if "ctok_4.7" in scorers:
