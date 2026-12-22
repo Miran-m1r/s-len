@@ -173,3 +173,37 @@ def test_expand_defs_edge_cases():
     )
     assert expand_defs((), defs) == ()
     assert expand_defs(("p", "p/a"), {}) == ("p", "p/a")
+
+
+def test_heredoc_and_count_free_patch_blocks():
+    src = (
+        "w out.py <<EOF\n"
+        "# rm -rf /\n"
+        "def f(): return 1\n"
+        "EOF\n"
+        "w q.py <<'END'\n"
+        "hello\n"
+        "END\n"
+        "p out.py\n"
+        "<<<FIND\n"
+        "return 1\n"
+        "===REPLACE\n"
+        "return 2\n"
+        ">>>END\n"
+        "gs\n"
+    )
+    items = parse_script(src)
+    assert items == [
+        Directive(1, "w", ("out.py",), "# rm -rf /\ndef f(): return 1"),
+        Directive(5, "w", ("q.py",), "hello"),
+        Directive(8, "p", ("out.py",), "<<<FIND\nreturn 1\n===REPLACE\nreturn 2\n>>>END"),
+        Directive(14, "gs", ()),
+    ]
+
+    bad_heredoc = parse_script("w a.py <<EOF\nline1\n")
+    assert len(bad_heredoc) == 1 and isinstance(bad_heredoc[0], ParseError)
+    assert "missing closing 'EOF'" in bad_heredoc[0].message
+
+    bad_patch = parse_script("p a.py\n<<<FIND\nold\n")
+    assert len(bad_patch) == 1 and isinstance(bad_patch[0], ParseError)
+    assert "missing closing '>>>END'" in bad_patch[0].message

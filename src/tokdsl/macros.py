@@ -776,7 +776,7 @@ def _handle_fs_patch(ctx: _ExecCtx) -> MacroResult:
             ok=False,
             exit_code=2,
             stdout="",
-            stderr="patch requires verbatim body",
+            stderr="patch requires body:\np <path>\n<<<FIND\nold\n===REPLACE\nnew\n>>>END",
             redacted_argv=redacted,
             tier=tier,
             compressor=ctx.spec.output_compressor,

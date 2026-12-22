@@ -2,16 +2,23 @@
 name: tokdsl
 description: Compact DSL via x/x2/h tools
 ---
-1 directive/line, single spaces, "..." quotes spaces, # comments.
-Tools: x(s)=T0/T1, x2(s)=approved T2, h(topic?)=help.
-Ops (h <domain> for full list):
-fs: r path [s] [e], w path <<N, p path <<N, g pat [path], ls [path], del path [T2]
-git: gs, gd [ref], log [n], br, gc msg, push br msg [T2]
-dev: t [target], b
-meta: def @a val, rst, sl id [s] [e]
-<<N: next N raw lines literal (no parse/def expand).
-p body (1 marker/line): <<<FIND, old, ===REPLACE, new, >>>END.
-@a expands @a and @a/sub in args.
-$xx aliases are opaque secrets: never slice, inspect, hash, alter, or invent.
-Domains: fs git gh dev os net raw.
-err need_t2: ask user before x2. sink_denied: stop. Fix bad_line:N/bad_op/bad_ref.
+1 cmd/line, single spaces, "..." quotes, # comments. Call ops directly (NO fs/git/dev/raw prefix).
+Tools: x=default (all safe ops); x2=user-approved T2 ONLY; h=help. Never retry errors with x2.
+r path [start] [end] (1-based) | g pat [path] | ls [path] | del path
+gs | gd [ref] | log [3] | br | gc "msg" | push br "msg"
+t [path]=run tests | b=build | def @a val | rst | sl id [start] [end]
+Write (literal):
+w path <<EOF
+line 1
+EOF
+(or <<2 count)
+Patch (no count):
+p path
+<<<FIND
+old
+===REPLACE
+new
+>>>END
+@a expands @a and @a/sub. $xx = opaque secret: never slice, alter, or invent.
+h <d>: fs git gh dev os net raw.
+err need_t2: ask user before x2. sink_denied: stop.

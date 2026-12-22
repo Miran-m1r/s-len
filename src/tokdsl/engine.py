@@ -26,6 +26,48 @@ from tokdsl.vault import UnknownAliasError, Vault, load_or_create_master_key
 _LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
 _DEFAULT_MACROS_PATH = Path(__file__).resolve().parents[2] / "spec" / "macros.toml"
 _DEFAULT_WRAP_TIMEOUT = 30
+_BAD_OP_HINTS: dict[str, str] = {
+    "fs": "no prefix; use r/w/p/g/ls/del",
+    "fs:": "no prefix; use r/w/p/g/ls/del",
+    "git": "no prefix; use gs/gd/log/br/gc/push",
+    "git:": "no prefix; use gs/gd/log/br/gc/push",
+    "dev": "no prefix; use t/b/lint",
+    "dev:": "no prefix; use t/b/lint",
+    "gh": "no prefix; use prs/pr",
+    "gh:": "no prefix; use prs/pr",
+    "os": "no prefix; use app/url/cb/clips/rv/ps/port/kill",
+    "os:": "no prefix; use app/url/cb/clips/rv/ps/port/kill",
+    "net": "no prefix; use http",
+    "net:": "no prefix; use http",
+    "raw": "no prefix; use run <cmd>",
+    "raw:": "no prefix; use run <cmd>",
+    "status": "use gs",
+    "diff": "use gd",
+    "cat": "use r <path>",
+    "grep": "use g <pat> [path]",
+    "pytest": "use t [path]",
+    "python": "use t [path] for tests",
+    "python3": "use t [path] for tests",
+    "sed": "use r <path> [start] [end]",
+    "npm": "use b/t/lint/pk",
+    "head": "use r <path> 1 <n>",
+    "tail": "use r <path>",
+    "x": "omit x; pass op directly",
+    "x2": "omit x2; pass op directly",
+}
+
+
+def _bad_op_hint(op: str) -> str | None:
+    if op.startswith("!"):
+        return "omit !; use tokdsl op"
+    hint = _BAD_OP_HINTS.get(op)
+    if hint is not None:
+        return hint
+    if "." in op:
+        prefix = op.split(".", 1)[0]
+        if prefix in _BAD_OP_HINTS:
+            return _BAD_OP_HINTS[prefix]
+    return None
 # Unknown-alias rejection is kept narrow here because source files (.sh, .js, .php)
 # and commit/PR/regex text legitimately contain tokens like $id/$el/$vm/$tx;
 # fs.write/fs.patch enforce strict rejection specifically for .env targets in macros.py.
@@ -366,7 +408,10 @@ class Engine:
         except PolicyDeniedError as exc:
             kind = exc.code
             preview = self.masker.scrub_output(exc.preview or spec.op)
-            out = f"err {kind} {preview}"
+            if kind == "need_t2":
+                out = f"err need_t2 (ask user before x2): {preview}"
+            else:
+                out = f"err {kind} {preview}"
             self._audit_entry(
                 session_id=session_id,
                 tool=tool_name,
@@ -502,7 +547,8 @@ class Engine:
             spec = self.macros.get(item.op)
             if spec is None:
                 safe_op = self.masker.scrub_output(item.op)
-                out = f"err bad_op {safe_op}"
+                hint = _bad_op_hint(safe_op)
+                out = f"err bad_op {safe_op} ({hint})" if hint else f"err bad_op {safe_op}"
                 outputs.append(out)
                 self._audit_entry(
                     session_id=session_id,

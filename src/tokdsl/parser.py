@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 _LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
 _VERBATIM_RE = re.compile(r"<<([0-9]+)")
+_HEREDOC_TAG_RE = re.compile(r"<<(?:'([A-Za-z_][A-Za-z0-9_-]*)'|([A-Za-z_][A-Za-z0-9_-]*))")
 
 
 @dataclass(frozen=True)
@@ -148,7 +149,56 @@ def parse_script(
         last_text, last_quoted = tokens[-1]
         match = None if last_quoted else _VERBATIM_RE.fullmatch(last_text)
 
-        if match is not None:
+        heredoc_match = (
+            _HEREDOC_TAG_RE.fullmatch(last_text)
+            if (match is None and not last_quoted and len(tokens) >= 2 and op in ("w", "p"))
+            else None
+        )
+
+        if heredoc_match is not None:
+            tag = heredoc_match.group(1) or heredoc_match.group(2)
+            end_idx: int | None = None
+            for scan in range(idx + 1, total_lines):
+                if lines[scan] == tag:
+                    end_idx = scan
+                    break
+            if end_idx is None:
+                items.append(
+                    ParseError(
+                        line_no,
+                        f"truncated verbatim block: missing closing '{tag}' line (use <<EOF...EOF or integer <<2)",
+                        raw,
+                    )
+                )
+                break
+            body = "\n".join(lines[idx + 1 : end_idx])
+            raw_args = tuple(tok for tok, _ in tokens[1:-1])
+            idx = end_idx + 1
+        elif (
+            match is None
+            and op == "p"
+            and len(tokens) >= 2
+            and idx + 1 < total_lines
+            and lines[idx + 1].strip(" \t") == "<<<FIND"
+        ):
+            end_idx = None
+            for scan in range(idx + 1, total_lines):
+                if lines[scan].strip(" \t") == ">>>END":
+                    end_idx = scan
+                    break
+            if end_idx is None:
+                items.append(
+                    ParseError(
+                        line_no,
+                        "truncated patch block: missing closing '>>>END' line",
+                        raw,
+                    )
+                )
+                break
+            body = "\n".join(lines[idx + 1 : end_idx + 1])
+            raw_args = tuple(tok for tok, _ in tokens[1:])
+            idx = end_idx + 1
+        elif match is not None:
             if len(tokens) == 1:
                 items.append(
                     ParseError(line_no, "missing opcode before verbatim block", raw)

@@ -23,7 +23,7 @@ _ERR_INTERNAL = -32603
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "x",
-        "description": "Run tokdsl (T0/T1)",
+        "description": "Run tokdsl",
         "inputSchema": {
             "type": "object",
             "properties": {"s": {"type": "string"}},
@@ -32,7 +32,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "x2",
-        "description": "Run tokdsl (T2)",
+        "description": "Approved T2 only",
         "inputSchema": {
             "type": "object",
             "properties": {"s": {"type": "string"}},
