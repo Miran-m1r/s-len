@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import os
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from tokdsl.compactor import compact_context
@@ -69,8 +72,9 @@ def test_auto_compressor_covers_common_commands_and_saves_tokens(tmp_path: Path)
     diag_cmp = compress_output((FIXTURES / "ruff_mypy.txt").read_text(), "auto", session=session)
     assert "src/auth/login.py:" in diag_cmp and "Found 4 errors" in diag_cmp
     pytest_cmp = compress_output((FIXTURES / "pytest_output.txt").read_text(), "auto", session=session)
-    assert "=====" not in pytest_cmp and "test_add" not in pytest_cmp or "FAILED" in pytest_cmp
-    assert "FAILED" in pytest_cmp and "_____" not in pytest_cmp
+    assert "=====" not in pytest_cmp
+    assert "_____" not in pytest_cmp
+    assert "FAILED" in pytest_cmp
 
 
 def test_auto_archives_long_generic_output_losslessly(tmp_path: Path):
@@ -99,13 +103,74 @@ def test_engine_compact_masks_secrets_preserves_refs_and_reduces_tokens(tmp_path
 
     compacted = eng.compact(raw, session_id="cmp1")
     assert "sk-proj-fakeCompactTestSecret99999" not in compacted
-    assert "$" in compacted  # masked secret alias preserved
+    assert re.search(r"\$[a-z]{2,32}(?![A-Za-z0-9_])", compacted) is not None
     assert "@a" in compacted
     assert "src/calc.py:12" in compacted
     assert "err need_t2" in compacted
     assert "FAILED tests/test_a.py::test_add_basic" in compacted
     assert 'cols=["id","name","status"]' in compacted
     assert o2(compacted) < o2(raw)
+
+
+def test_engine_compact_scrubs_encoded_copies_of_newly_masked_secrets(tmp_path: Path):
+    eng = _make_engine(tmp_path)
+    secret = "sk-proj-newlyDiscoveredCompactSecret999"
+    b64 = base64.b64encode(secret.encode("ascii")).decode("ascii")
+    out = eng.compact(f"encoded={b64} raw={secret}", session_id="cmp_b64")
+    assert secret not in out
+    assert b64 not in out
+    assert re.search(r"\$[a-z]{2,32}(?![A-Za-z0-9_])", out) is not None
+
+
+def test_compact_small_max_lines_and_envelope_must_keep():
+    # Envelope noise must never drop lines holding $xx aliases or err codes.
+    env_out = compact_context(
+        "Request ID: $ab\n[debug meta err bad_ref]\nDuration: 12ms\nkeep me\n"
+    )
+    assert "$ab" in env_out
+    assert "err bad_ref" in env_out
+    assert "Duration: 12ms" not in env_out
+
+    # max_section_lines=4 must not overlap head/tail or duplicate lines.
+    five = "\n".join(f"item {i}" for i in range(5))
+    small = compact_context(five, max_section_lines=4)
+    assert len(small.splitlines()) == 4
+    assert small.count("item 2") <= 1
+    assert small.count("item 3") <= 1
+    assert "item 0" in small and "item 4" in small and "2 lines omitted" in small
+
+
+def test_pytest_banner_linear_time_and_id_alias_guard(tmp_path: Path):
+    from tokdsl.compressors import _fold_pytest_banners
+
+    evil = "=====" + (" " * 2500) + "====="
+    t0 = time.monotonic()
+    res = _fold_pytest_banners(evil)
+    assert time.monotonic() - t0 < 0.2
+    assert res != "="
+
+    pure_div = "==========="
+    assert _fold_pytest_banners(pure_div) == ""
+
+    # 32-char lowercase hex-shaped $alias must not be mangled into $<hex>
+    alias_32 = "$" + ("a" * 32)
+    assert compress_output(alias_32, "auto") == alias_32
+
+    # Sparse markdown table must preserve blank columns instead of shifting left.
+    tbl = "| id | name | note | role |\n|---|---|---|---|\n| 1 | alice | | admin |"
+    tbl_out = compress_output(tbl, "auto")
+    assert "1 | alice |  | admin" in tbl_out
+
+    # ls -lh decimal sizes and trusted root folding
+    root = tmp_path / "repo"
+    ls_txt = f"drwxr-xr-x 2 dev staff 4.2K Dec 22 10:00 src\nlrwxr-xr-x 1 dev staff 24 Dec 22 10:00 ln -> {root}/a.py\n-rw-r--r-- 1 dev staff 12 Dec 22 10:00 b.py"
+    ls_out = compress_output(ls_txt, "auto", trusted_roots=(root,))
+    assert "d src (4.2K)" in ls_out and "ln -> a.py" in ls_out
+
+    # diagnostics folds roots inside error message body
+    diag_txt = f"src/a.py:1: error: cannot load {root}/missing.py\nsrc/a.py:2: error: bad type"
+    diag_out = compress_output(diag_txt, "auto", trusted_roots=(root,))
+    assert str(root) not in diag_out and "missing.py" in diag_out
 
 
 def test_compact_context_preserves_must_keep_lines_in_long_section(tmp_path: Path):

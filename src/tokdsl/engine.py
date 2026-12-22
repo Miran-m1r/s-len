@@ -464,7 +464,7 @@ class Engine:
                 self.masker.scrub_output(result.stderr), source_path=None
             )
         raw_combined = _combine_streams(scrubbed_stdout, scrubbed_stderr)
-        if result.compressor in ("raw", "auto") and not result.ok and not scrubbed_stdout and scrubbed_stderr:
+        if result.compressor == "raw" and not result.ok and not scrubbed_stdout and scrubbed_stderr:
             compressed = f"err {result.exit_code} {scrubbed_stderr.strip()}"
         else:
             compressed = compress_output(
@@ -663,6 +663,7 @@ class Engine:
         *,
         session_id: str = "default",
         max_section_lines: int = 40,
+        source_path: Path | None = None,
     ) -> str:
         """Mask, scrub, and deterministically compact a long transcript or tool history."""
         session = SessionStore(
@@ -670,7 +671,8 @@ class Engine:
             session_id,
             ttl_seconds=self.config.session_ttl_seconds,
         )
-        safe = self.masker.mask_text(self.masker.scrub_output(text), source_path=None)
+        # Mask first so newly discovered secrets are vaulted before scrub_output scans encoded copies.
+        safe = self.masker.scrub_output(self.masker.mask_text(text, source_path=source_path))
         compacted = compact_context(
             safe,
             session=session,

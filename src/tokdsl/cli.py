@@ -107,10 +107,12 @@ def _cmd_compact(args: argparse.Namespace) -> int:
     _validate_session_id(args.session)
     text = sys.stdin.read()
     engine = _build_engine(args)
+    source = Path(args.source) if args.source else None
     compacted = engine.compact(
         text,
         session_id=args.session,
         max_section_lines=args.max_lines,
+        source_path=source,
     )
     if args.stats:
         from tokdsl.tokenizer_bench import load_scorers
@@ -221,6 +223,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "compact",
         help="Deterministically compact long transcripts/tool logs read from stdin",
     )
+    p_compact.add_argument("--source", default=None, metavar="PATH", help="Source path for .env masking")
     p_compact.add_argument("--max-lines", type=int, default=40, metavar="N")
     p_compact.add_argument("--stats", action="store_true", help="Print token stats to stderr")
     _add_config_args(p_compact, with_roots=True, with_session=True, default_session="default")

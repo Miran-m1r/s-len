@@ -83,7 +83,7 @@ Overall: **16/32 (50%) → 29/32 (90.6%)** with zero leaks and zero unapproved d
 
 ### 3. Universal `auto` & Context Compaction (v0.2)
 
-Measured offline on realistic developer command outputs (`tests/fixtures/`):
+Measured offline on realistic developer command outputs (`tests/fixtures/`, standalone `session=None`):
 
 | Output type | `o200k_base` (raw → cmp) | `ctok_4.7` (raw → cmp) | Savings (`o200k`) |
 | --- | ---: | ---: | ---: |

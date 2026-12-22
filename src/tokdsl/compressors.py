@@ -20,15 +20,15 @@ _SPACE_TS_RE = re.compile(
 _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
-_LONG_HEX_RE = re.compile(r"\b(?:sha256:)?[0-9a-f]{32,64}\b")
-_PYTEST_LONG_BANNER_RE = re.compile(r"^[=_]{5,}\s*(.+?)\s*[=_]{5,}$")
+_LONG_HEX_RE = re.compile(r"(?<!\$)\b(?:sha256:)?[0-9a-f]{32,64}\b")
 _LS_LINE_RE = re.compile(
-    r"^(?P<mode>[dlcbps-][rwxstST-]{9}[@+]?)\s+\d+\s+\S+\s+\S+\s+(?P<size>\d+[KMGT]?)\s+"
+    r"^(?P<mode>[dlcbps-][rwxstST-]{9}[@+]?)\s+\d+\s+\S+\s+\S+\s+(?P<size>\d+(?:\.\d+)?[KMGT]?)\s+"
     r"(?P<date>[A-Z][a-z]{2}\s+\d{1,2}\s+[\d:]+)\s+(?P<name>.+)$"
 )
 _DIAG_LINE_RE = re.compile(
-    r"^(?P<file>[^\s:()]+(?:\.[A-Za-z0-9]+)?)(?::(?P<line>\d+)(?::(?P<col>\d+))?|\((?P<tline>\d+),(?P<tcol>\d+)\)):\s*(?P<rest>.+)$"
+    r"^(?P<file>[^\s:()]+)(?::(?P<line>\d+)(?::(?P<col>\d+))?|\((?P<tline>\d+),(?P<tcol>\d+)\)):\s*(?P<rest>.+)$"
 )
+_DIAG_CARET_RE = re.compile(r"^[\s|^~]+$")
 _DIAG_SUMMARY_RE = re.compile(r"^(?:Found \d+ error|All checks passed|Success: no issues found)")
 _PKG_NOISE_RE = re.compile(
     r"^\s*(?:"
@@ -48,7 +48,7 @@ _CONTAINER_NOISE_RE = re.compile(
     r"naming to |resolve image config|DONE \d+\.\d+s|\[stage-\d"
     r")"
 )
-_TABLE_BORDER_RE = re.compile(r"^\s*[+|][-+|=[ ]{3,}[+|]\s*$")
+_TABLE_BORDER_RE = re.compile(r"^\s*[+|][-+|= ]{3,}[+|]\s*$")
 _TABLE_SEP_RE = re.compile(r"^\s*-{5,}\s*$")
 _AUTO_MAX_LINES = 60
 _AUTO_HEAD_LINES = 20
@@ -193,10 +193,22 @@ def _fold_ids(text: str) -> str:
 
 
 def _fold_pytest_banners(text: str) -> str:
+    """Strip long >=5-char pytest `=`/`_` banner padding in O(n) time without corrupting pure dividers."""
     out: list[str] = []
     for line in _split_lines(text):
-        m = _PYTEST_LONG_BANNER_RE.match(line)
-        out.append(m.group(1) if m else line)
+        left = line.lstrip("=_")
+        prefix_len = len(line) - len(left)
+        right = line.rstrip("=_")
+        suffix_len = len(line) - len(right)
+        if prefix_len >= 5 and suffix_len >= 5 and prefix_len < len(line):
+            inner = line[prefix_len : len(line) - suffix_len].strip()
+            if inner and inner.strip("=_"):
+                out.append(inner)
+                continue
+        if prefix_len >= 5 and not left.strip():
+            # Pure divider line of `=` or `_` chars -> omit safely.
+            continue
+        out.append(line)
     return "\n".join(out)
 
 
@@ -246,7 +258,12 @@ def _compress_json(raw: str, *, session: SessionStore | None) -> str | None:
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
 
 
-def _compress_listing(raw: str, *, session: SessionStore | None) -> str:
+def _compress_listing(
+    raw: str,
+    *,
+    session: SessionStore | None,
+    roots: tuple[str, ...] = (),
+) -> str:
     lines = _split_lines(raw)
     out: list[str] = []
     for line in lines:
@@ -256,9 +273,10 @@ def _compress_listing(raw: str, *, session: SessionStore | None) -> str:
         if m is not None:
             ftype = m.group("mode")[0]
             prefix = "d " if ftype == "d" else ("l " if ftype == "l" else "")
-            out.append(f"{prefix}{m.group('name')} ({m.group('size')})")
+            name = _fold_roots(m.group("name"), roots)
+            out.append(f"{prefix}{name} ({m.group('size')})")
         elif line.strip():
-            out.append(line.rstrip())
+            out.append(_fold_roots(line.rstrip(), roots))
     return "\n".join(_archive_middle(out, session=session, max_lines=40, head_n=25, tail_n=10))
 
 
@@ -273,7 +291,10 @@ def _compress_table(raw: str, *, session: SessionStore | None, roots: tuple[str,
         folded = _fold_ids(_fold_timestamps(_fold_roots(line.strip(), roots)))
         if "|" in folded:
             cells = [c.strip() for c in folded.strip("|").split("|")]
-            out.append(" ".join(c for c in cells if c))
+            if any(c == "" for c in cells):
+                out.append(" | ".join(cells))
+            else:
+                out.append(" ".join(cells))
         else:
             out.append(re.sub(r"\s{2,}", " ", folded))
     deduped = _dedup_lines(out)
@@ -342,7 +363,7 @@ def _compress_diagnostics(
         stripped = line.strip()
         if not stripped:
             continue
-        if stripped in ("|", "^", "~") or re.fullmatch(r"[\s|^~]+", stripped):
+        if _DIAG_CARET_RE.match(stripped):
             omitted.append(line)
             continue
         m = _DIAG_LINE_RE.match(line)
@@ -351,7 +372,8 @@ def _compress_diagnostics(
             lineno = m.group("line") or m.group("tline")
             col = m.group("col") or m.group("tcol")
             loc = f"{lineno}:{col}" if col else lineno
-            grouped.setdefault(path, []).append(f"  {loc}: {m.group('rest').strip()}")
+            rest = _fold_ids(_fold_timestamps(_fold_roots(m.group("rest").strip(), roots)))
+            grouped.setdefault(path, []).append(f"  {loc}: {rest}")
             continue
         tail.append(_fold_ids(_fold_timestamps(_fold_roots(stripped, roots))))
     out: list[str] = []
@@ -455,7 +477,7 @@ def _compress_auto(
     if kind == "container":
         return _compress_container(raw, session=session, roots=roots)
     if kind == "listing":
-        return _compress_listing(raw, session=session)
+        return _compress_listing(raw, session=session, roots=roots)
     if kind == "diagnostics":
         return _compress_diagnostics(raw, session=session, roots=roots)
     if kind == "table":
@@ -955,7 +977,7 @@ def compress_output(
         res = _compress_json(raw, session=session)
         return res if res is not None else _compress_dedup(raw, roots=roots)
     if name == "listing":
-        return _compress_listing(raw, session=session)
+        return _compress_listing(raw, session=session, roots=roots)
     if name == "table":
         return _compress_table(raw, session=session, roots=roots)
     if name == "pkg":

@@ -44,7 +44,7 @@ def _compact_paragraph(
 ) -> str:
     processed: list[str] = []
     for line in lines:
-        if _ENVELOPE_NOISE_RE.match(line):
+        if _ENVELOPE_NOISE_RE.match(line) and not _MUST_KEEP_RE.search(line):
             continue
         cleaned = _fold_ids(_fold_timestamps(_fold_roots(line.rstrip(), roots)))
         processed.append(cleaned)
@@ -83,8 +83,13 @@ def _compact_paragraph(
     if len(deduped) <= max_section_lines:
         return "\n".join(deduped)
 
-    head_n = max(4, min(10, max_section_lines // 3))
-    tail_n = max(3, min(6, max_section_lines // 5))
+    # Reserve at least 1 line for the slice marker so head and tail never overlap.
+    budget = max(2, max_section_lines - 1)
+    head_n = min(10, max(1, (budget * 2) // 3))
+    tail_n = min(6, max(1, budget - head_n))
+    if head_n + tail_n >= len(deduped):
+        head_n = max(1, len(deduped) // 2)
+        tail_n = max(1, len(deduped) - head_n - 1)
     head = deduped[:head_n]
     tail = deduped[-tail_n:]
     middle = deduped[head_n : len(deduped) - tail_n]
@@ -137,8 +142,6 @@ def compact_context(
     def _flush_para() -> None:
         if not para:
             return
-        # Route standalone non-fenced tool blocks (diffs, json, kubectl, etc.) via auto
-        # when the whole block is clearly structured command output.
         block_text = "\n".join(para)
         compacted = _compact_paragraph(
             para,
