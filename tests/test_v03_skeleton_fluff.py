@@ -164,6 +164,15 @@ def test_engine_sk_and_read_cache_unchanged_diff_and_full(tmp_path: Path):
     sk_again = eng.execute(f"sk {mod}", session_id="rc1")
     assert sk_again.startswith("unchanged ")
 
+    # 1c. Small edit while in skeleton mode -> compact skeleton diff (not full skeleton!)
+    mod.write_text(original.replace("DEFAULT_TIMEOUT = 30", "DEFAULT_TIMEOUT = 45"), encoding="utf-8")
+    sk_changed = eng.execute(f"sk {mod}", session_id="rc1")
+    assert sk_changed.startswith("changed ") and "skeleton" in sk_changed
+    assert "-DEFAULT_TIMEOUT = 30" in sk_changed and "+DEFAULT_TIMEOUT = 45" in sk_changed
+    # Restore original so subsequent assertions test the original full/diff path
+    mod.write_text(original, encoding="utf-8")
+    eng.execute(f"sk {mod}", session_id="rc1")
+
     # 2. First full read after sk MUST return full body (no amnesia!)
     full_first = eng.execute(f"r {mod}", session_id="rc1")
     assert "return 'valid-v3'" in full_first

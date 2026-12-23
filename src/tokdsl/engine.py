@@ -537,6 +537,22 @@ class Engine:
                 saw_full=(not was_skel),
             )
             if was_skel:
+                if prev is not None and isinstance(prev["masked_text"], str):
+                    prev_skel, prev_was = extract_skeleton(prev["masked_text"], raw_path)
+                    if prev_was:
+                        diff_lines = list(
+                            difflib.unified_diff(
+                                _split_lines_strict(prev_skel),
+                                _split_lines_strict(skel),
+                                fromfile=f"a/{raw_path}",
+                                tofile=f"b/{raw_path}",
+                                lineterm="",
+                                n=1,
+                            )
+                        )
+                        diff_text = "\n".join(diff_lines)
+                        if diff_text and len(diff_text) < int(len(skel) * 0.6):
+                            return f"changed {raw_path} (skeleton {prev['line_count']}L->{line_count}L, slice:{slice_id})\n{diff_text}"
                 return f"{skel}\n[full {line_count}L -> slice:{slice_id}; r {raw_path} full]"
             return masked_text
 
