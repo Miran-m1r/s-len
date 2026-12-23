@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+import gzip
+import io
+import ipaddress
 import math
 import re
 import string
@@ -247,14 +250,68 @@ def _encoded_variants(value: str) -> tuple[str, ...]:
     raw = value.encode("utf-8")
     b64_std = base64.b64encode(raw).decode("ascii")
     b64_url = base64.urlsafe_b64encode(raw).decode("ascii")
-    return (
+    variants = [
         value,
         urllib.parse.quote(value, safe=""),
         b64_std,
         b64_std.rstrip("="),
         b64_url,
         b64_url.rstrip("="),
-    )
+    ]
+    if len(raw) >= 6:
+        hex_low = raw.hex()
+        variants.append(hex_low)
+        if hex_low != hex_low.upper():
+            variants.append(hex_low.upper())
+    return tuple(variants)
+
+
+_MAX_GZIP_DECOMPRESS_BYTES = 65536
+_B64_GZIP_RE = re.compile(r"\bH4sI[A-Za-z0-9+/=_-]{16,}")
+_HOME_DIR_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_SAFE_EMAIL_DOMAINS = frozenset({"example.com", "example.org", "example.net", "test.local", "localhost"})
+
+
+def _scrub_b64_gzip_blobs(text: str, secrets: list[tuple[str, str]]) -> str:
+    """Safely inspect H4sI... Base64-gzip blobs (bounded decompression) for vaulted secrets."""
+    if not secrets or "H4sI" not in text:
+        return text
+
+    def _check_blob(match: re.Match[str]) -> str:
+        blob = match.group(0)
+        padded = blob + ("=" * ((4 - len(blob) % 4) % 4))
+        try:
+            compressed = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=False)
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as gz:
+                data = gz.read(_MAX_GZIP_DECOMPRESS_BYTES + 1)
+            if len(data) > _MAX_GZIP_DECOMPRESS_BYTES:
+                return blob
+            decoded = data.decode("utf-8", errors="ignore")
+        except Exception:
+            return blob
+        for alias, value in secrets:
+            if len(value) >= _MIN_ENCODED_SCRUB_LEN and value in decoded:
+                return f"[REDACTED:{alias}]"
+        return blob
+
+    return _B64_GZIP_RE.sub(_check_blob, text)
+
+
+def _is_public_ipv4(raw_ip: str) -> bool:
+    try:
+        ip = ipaddress.IPv4Address(raw_ip)
+    except ValueError:
+        return False
+    if ip.is_loopback or ip.is_private or ip.is_unspecified or ip.is_multicast or ip.is_link_local or ip.is_reserved:
+        return False
+    if any(
+        ip in ipaddress.IPv4Network(net)
+        for net in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+    ):
+        return False
+    return True
 
 
 class Masker:
@@ -502,7 +559,28 @@ class Masker:
             result = self._mask_env_text(result, origin_path=origin_path)
         result = self._mask_known_credentials(result, origin_path=origin_path)
         result = self._mask_internal_identifiers(result, origin_path=origin_path)
+        if getattr(self._config, "mask_pii", False):
+            result = self._mask_pii(result, origin_path=origin_path)
         return result
+
+    def _mask_pii(self, text: str, *, origin_path: str | None) -> str:
+        out = _HOME_DIR_RE.sub("~/", text)
+
+        def _mask_email(match: re.Match[str]) -> str:
+            domain = match.group(1).lower()
+            if domain in _SAFE_EMAIL_DOMAINS:
+                return match.group(0)
+            return self._vault.mask_value(match.group(0), "email", origin_path=origin_path)
+
+        def _mask_ip(match: re.Match[str]) -> str:
+            raw_ip = match.group(0)
+            if not _is_public_ipv4(raw_ip):
+                return raw_ip
+            return self._vault.mask_value(raw_ip, "ip", origin_path=origin_path)
+
+        out = _EMAIL_RE.sub(_mask_email, out)
+        out = _IPV4_RE.sub(_mask_ip, out)
+        return out
 
     def scrub_output(self, text: str) -> str:
         """Strip ANSI and scrub exact/encoded vault secrets and known credentials."""
@@ -549,8 +627,12 @@ class Masker:
 
             result = pattern.sub(_replace, result)
 
-        return self._mask_known_credentials(
+        result = self._mask_known_credentials(
             result,
             origin_path=None,
             known_aliases=known_aliases,
         )
+        result = _scrub_b64_gzip_blobs(result, secrets)
+        if getattr(self._config, "mask_pii", False):
+            result = self._mask_pii(result, origin_path=None)
+        return result

@@ -23,6 +23,7 @@ from tokdsl.macros import (
 )
 from tokdsl.masker import Masker
 from tokdsl.parser import Directive, ParseError, expand_defs, parse_script
+from tokdsl.resources import resource_path
 from tokdsl.session import SessionStore, prune_expired_sessions
 from tokdsl.skeleton import extract_skeleton
 from tokdsl.vault import UnknownAliasError, Vault, load_or_create_master_key
@@ -30,7 +31,7 @@ from tokdsl.vault import UnknownAliasError, Vault, load_or_create_master_key
 _READ_CACHE_MIN_CHARS = 160
 
 _LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
-_DEFAULT_MACROS_PATH = Path(__file__).resolve().parents[2] / "spec" / "macros.toml"
+_DEFAULT_MACROS_PATH = resource_path("macros.toml")
 _DEFAULT_WRAP_TIMEOUT = 30
 _BAD_OP_HINTS: dict[str, str] = {
     "fs": "no prefix; use r/w/p/g/ls/del",

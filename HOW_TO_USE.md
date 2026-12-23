@@ -155,6 +155,17 @@ Example MCP config JSON (works with Claude Code, Antigravity, Codex, and other s
 }
 ```
 
+### Hybrid Claude Code Hook Setup (v0.4)
+
+Protect against accidental direct reads of `.env` / `.pem` / `~/.ssh` / `printenv` and automatically scrub/compress noisy `Bash` output:
+
+```bash
+# Project-local .claude/settings.json (merges idempotently; add --global for ~/.claude/settings.json)
+s-len init claude --root /path/to/your-repo
+# Preview without writing:
+s-len init claude --root /path/to/your-repo --dry-run
+```
+
 ### Load `SKILL.md`
 
 Point your agent's skill/rules loader at [`SKILL.md`](SKILL.md) (only **`246` `o200k_base` / `356` `ctok_4.7` tokens**). It teaches the agent the entire core grammar without inflating context.
@@ -179,6 +190,8 @@ Key options:
 - `internal_identifiers = ["AcmeInternal", "ProjectCodename"]` — Company/internal terms deterministically masked on reads, diffs, logs, tests, HTTP responses, and `wrap` output.
 - `allowed_apps = ["Visual Studio Code"]` — macOS apps allowed via `app` at `T1` (empty allows any app name).
 - `allowed_http_hosts = ["api.example.com"]` — Non-local hosts allowed for `net.http` (loopback `127.0.0.1`/`localhost` is `T0` for GET).
+- `allowed_http_headers = ["Authorization"]` — Custom HTTP header names allowed in an optional `<<<HEADERS ... >>>END_HEADERS` block on `net.http` (used with `<<EOF`).
+- `mask_pii = false` — Set `true` to anonymize `/Users/*/` & `/home/*/` → `~/` and mask external emails/public IPv4 addresses (loopback, private, RFC 5737, and `example.com` are exempt).
 - `safe_raw_cmds = ["echo", "pwd", "which", "uname", "date", "wc"]` — Commands allowed via `run` at `T0` (`wc` enforces trusted-root containment on path arguments).
 - `static_t2_allowlist = []` — Specific macro signatures pre-approved if you choose.
 

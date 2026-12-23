@@ -38,6 +38,8 @@ S-len intentionally targets **commands, structured outputs, repeated paths (`@a`
 - **Adaptive AST skeleton & read cache (v0.3):** `sk path` extracts Python AST / JS-TS signatures with exact line ranges (`>= 80` lines only; smaller files return full text to prevent wasted re-reads). Whole-file `r path` tracks `saw_full` + SHA-256 of masked content, returning `unchanged` or compact `changed` unified diffs while keeping `r path full` and `slice:<id>` always available.
 - **Lockfile / generated-file diff summarization (v0.3):** Collapses `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `Cargo.lock`, `go.sum`, `*.min.js`, `*.map`, and `*.svg` diffs to `lockfile/gen +A/-D [-> slice:<id>]` while preserving every real source-code line.
 - **Rule-based EN/TR fluff trimmer & terse output profile (v0.3):** `s-len trim` (`--lang auto|en|tr`, `--mode in|out|both`) removes harmless politeness/filler wrappers while strictly protecting code blocks, negations, constraints, `file:line`, `@a`, and `$xx` aliases. Optional [`TERSE.md`](TERSE.md) cuts expensive output tokens at generation time; `s-len compact` auto-strips past assistant boilerplate.
+- **Hybrid Claude Code hooks & wheel packaging (v0.4):** `s-len init claude` configures MCP + `PreToolUse` (blocks direct `.env`/`.pem`/`.ssh`/`printenv` reads) + `PostToolUse` (auto-masks and compresses noisy `Bash` output). Bundled resources load via `importlib.resources` (`pip wheel` / non-editable installs work outside the repo root).
+- **Linux OS adapter & hardened privacy (v0.4):** `os` macros support both macOS and Linux (`xdg-open`, `wl-paste`/`xclip`/`xsel`, `ss`/`lsof`). `scrub_output` scans plain, URL-encoded, Base64, **hex**, and bounded **Base64-gzip (`H4sI...`)** secret variants. Opt-in `mask_pii = true` anonymizes `/Users/*/` & `/home/*/` → `~/` plus external emails and public IPv4s (exempting loopback/private/documentation ranges). Strict GNU `wc` flag allowlist, generic `MacroSpec.allowed_unmask_sinks` dispatcher enforcement, and allowlisted `net.http` `<<<HEADERS` blocks.
 - **Redacted JSONL audit log:** Every call is logged with `0600` permissions and scrubbed arguments/output.
 
 ---
@@ -151,13 +153,14 @@ spec/tokens.json        Cross-tokenizer opcode & alias matrix
 spec/macros.toml        Declarative argv macro definitions
 spec/config.example.toml Example user config
 src/tokdsl/             Core runtime (engine, parser, vault, masker, macros, compressors, audit, mcp_server, cli, benchmark)
-tests/                  144 unit, integration, safety, and benchmark-gate tests
+tests/                  150 unit, integration, safety, and benchmark-gate tests
 ```
 
 ---
 
-## Roadmap (v0.3+)
+## Roadmap (v0.5+)
 
-- **Cross-platform adapters:** Linux and Windows OS adapters alongside macOS.
-- **Wheel packaging:** Switch repo-relative `spec/`/`SKILL.md` lookups to `importlib.resources`.
-- **Stronger `net.http` & `wc` hardening:** Optional custom header policy, strict safe-flag allowlists for GNU `wc`, and generic `allowed_unmask_sinks` dispatcher enforcement.
+- **Local savings dashboard (`s-len stats` / `s-len ui`):** Zero-dependency HTML report rendered from `audit.jsonl`.
+- **README split-screen terminal demo:** 20-second recording showcasing real token savings and zero leaks.
+- **PyPI release (`uvx s-len mcp`):** Automated wheel publishing.
+- **Windows adapter & Cursor/Antigravity hook adapters.**

@@ -17,13 +17,14 @@ from tokdsl.compressors import compress_output
 from tokdsl.config import load_config
 from tokdsl.engine import Engine
 from tokdsl.mcp_server import TOOLS
+from tokdsl.resources import read_resource_text, resource_path
 from tokdsl.session import SessionStore
 from tokdsl.tokenizer_bench import Scorer, load_scorers
 
 TURNS: tuple[int, ...] = (1, 3, 5, 10, 25, 50)
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_FIXTURES_DIR = _REPO_ROOT / "tests" / "fixtures"
-_SKILL_MD_PATH = _REPO_ROOT / "SKILL.md"
+_SKILL_MD_PATH = resource_path("SKILL.md")
 
 _ENV_SECRET_KEYS: frozenset[str] = frozenset(
     {"OPENAI_API_KEY", "GITHUB_TOKEN", "DATABASE_URL", "SESSION_SECRET"}
@@ -407,7 +408,7 @@ def run_benchmark(
 ) -> dict[str, Any]:
     """Run offline token-savings, fidelity, leak, and T2-gate benchmarks."""
     fixtures_path = Path(fixtures_dir)
-    skill_text = _SKILL_MD_PATH.read_text(encoding="utf-8")
+    skill_text = read_resource_text("SKILL.md")
     tools_json = _prefixed_tools_json(mcp_prefix)
     scorers = load_scorers(use_hf=False)
 

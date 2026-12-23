@@ -151,7 +151,7 @@ def parse_script(
 
         heredoc_match = (
             _HEREDOC_TAG_RE.fullmatch(last_text)
-            if (match is None and not last_quoted and len(tokens) >= 2 and op in ("w", "p"))
+            if (match is None and not last_quoted and len(tokens) >= 2 and op in ("w", "p", "http"))
             else None
         )
 

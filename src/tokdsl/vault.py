@@ -34,7 +34,9 @@ _HKDF_AEAD_INFO = b"tokdsl-aead"
 _MAX_ALIAS_LEN = 32
 _COLLISION_TRIES_PER_LEN = 8
 _OPEN_MAX_RETRIES = 8
-_DEFAULT_TOKENS_SPEC_PATH = Path(__file__).resolve().parents[2] / "spec" / "tokens.json"
+from tokdsl.resources import read_resource_text, resource_path
+
+_DEFAULT_TOKENS_SPEC_PATH = resource_path("tokens.json")
 
 
 class UnmaskDeniedError(PermissionError):
@@ -347,7 +349,7 @@ def _ensure_private_vault_file(path: Path) -> None:
 def _load_tokens_spec(tokens_spec: dict[str, Any] | None) -> tuple[str, str, int]:
     data = tokens_spec
     if data is None:
-        data = json.loads(_DEFAULT_TOKENS_SPEC_PATH.read_text(encoding="utf-8"))
+        data = json.loads(read_resource_text("tokens.json"))
     if not isinstance(data, dict):
         raise ValueError("tokens_spec must be a dict")
     prefix = data.get("alias_prefix")

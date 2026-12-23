@@ -161,6 +161,57 @@ def _cmd_trim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_hook(args: argparse.Namespace) -> int:
+    import json
+
+    from tokdsl.hooks import evaluate_pre_tool_use, process_post_tool_use
+
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        return 0
+    if args.phase == "pre":
+        reply = evaluate_pre_tool_use(payload)
+    else:
+        engine = _build_engine(args)
+        reply = process_post_tool_use(payload, engine)
+    if reply is not None:
+        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    import json
+
+    from tokdsl.hooks import build_claude_settings
+
+    if args.target != "claude":
+        print(f"unsupported init target: {args.target}", file=sys.stderr)
+        return 2
+    root = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
+    settings_path = (
+        Path.home() / ".claude" / "settings.json"
+        if args.global_scope
+        else root / ".claude" / "settings.json"
+    )
+    existing: dict = {}
+    if settings_path.exists():
+        existing = json.loads(settings_path.read_text(encoding="utf-8"))
+    merged = build_claude_settings(existing, root=root, command=args.command)
+    rendered = json.dumps(merged, indent=2) + "\n"
+    if args.dry_run:
+        sys.stdout.write(rendered)
+        sys.stdout.flush()
+        return 0
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(rendered, encoding="utf-8")
+    os.chmod(settings_path, 0o600)
+    print(f"ok init claude -> {settings_path}")
+    return 0
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     if args.tail <= 0:
         print("--tail must be a positive integer", file=sys.stderr)
@@ -265,6 +316,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_trim.add_argument("--mode", choices=("in", "out", "both"), default="in")
     p_trim.add_argument("--stats", action="store_true", help="Print token stats to stderr")
     p_trim.set_defaults(func=_cmd_trim)
+
+    p_hook = sub.add_parser("hook", help="Claude Code PreToolUse / PostToolUse hook handler")
+    p_hook.add_argument("phase", choices=("pre", "post"))
+    _add_config_args(p_hook, with_roots=True)
+    p_hook.set_defaults(func=_cmd_hook)
+
+    p_init = sub.add_parser("init", help="Generate IDE MCP + hybrid hook configuration")
+    p_init.add_argument("target", choices=("claude",))
+    p_init.add_argument("--root", default=None, metavar="PATH")
+    p_init.add_argument("--global", dest="global_scope", action="store_true")
+    p_init.add_argument("--command", default="s-len", metavar="CMD")
+    p_init.add_argument("--dry-run", action="store_true")
+    p_init.set_defaults(func=_cmd_init)
 
     p_mask = sub.add_parser("mask", help="Mask secrets read from stdin")
     p_mask.add_argument("--source", default=None, metavar="PATH")

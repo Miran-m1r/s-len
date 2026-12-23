@@ -15,6 +15,8 @@ internal_identifiers = []
 # Allowlists for macro execution.
 allowed_apps = []
 allowed_http_hosts = []
+allowed_http_headers = []
+mask_pii = false
 safe_raw_cmds = ["echo", "pwd", "which", "uname", "date", "wc"]
 
 # Static T2 macro allowlist (only used when explicitly opted in).

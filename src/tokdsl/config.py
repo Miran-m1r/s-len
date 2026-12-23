@@ -20,9 +20,11 @@ _KNOWN_CONFIG_KEYS: frozenset[str] = frozenset(
         "internal_identifiers",
         "allowed_apps",
         "allowed_http_hosts",
+        "allowed_http_headers",
         "safe_raw_cmds",
         "static_t2_allowlist",
         "session_ttl_seconds",
+        "mask_pii",
     }
 )
 
@@ -47,6 +49,8 @@ class Config:
     safe_raw_cmds: tuple[str, ...]
     static_t2_allowlist: tuple[str, ...]
     session_ttl_seconds: int = DEFAULT_SESSION_TTL_SECONDS
+    allowed_http_headers: tuple[str, ...] = ()
+    mask_pii: bool = False
 
 
 def _check_not_symlink(path: Path, label: str) -> None:
@@ -176,4 +180,6 @@ def load_config(
         session_ttl_seconds=_get_positive_int(
             data, "session_ttl_seconds", default=DEFAULT_SESSION_TTL_SECONDS
         ),
+        allowed_http_headers=tuple(h.lower() for h in _get_str_tuple(data, "allowed_http_headers")),
+        mask_pii=_get_bool(data, "mask_pii", default=False),
     )

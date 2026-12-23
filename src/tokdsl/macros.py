@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import shutil
 import stat
 import subprocess
 import sys
@@ -404,16 +405,44 @@ def _refuse_secret_aliases(
         )
 
 
+def _assert_sink_allowed(spec: MacroSpec | None, sink: str, preview: str) -> None:
+    """Enforce declarative MacroSpec.allowed_unmask_sinks generically."""
+    if spec is None:
+        return
+    allowed = spec.allowed_unmask_sinks
+    if not allowed:
+        raise PolicyDeniedError(
+            RiskTier.T2,
+            preview=preview,
+            reason=f"macro {spec.op!r} declares no allowed_unmask_sinks for {sink!r}",
+            code="sink_denied",
+        )
+    if sink.startswith("file:") and "file:origin" in allowed:
+        return
+    if sink.startswith("http:") and "http:host" in allowed:
+        return
+    if sink in allowed:
+        return
+    raise PolicyDeniedError(
+        RiskTier.T2,
+        preview=preview,
+        reason=f"sink {sink!r} not in allowed_unmask_sinks for macro {spec.op!r}",
+        code="sink_denied",
+    )
+
+
 def _unmask_text_for_sink(
     text: str,
     vault: Vault,
     *,
     sink: str,
     preview: str,
+    spec: MacroSpec | None = None,
 ) -> tuple[str, list[tuple[str, str]]]:
     aliases = _known_aliases_in_text(text, vault)
     if not aliases:
         return text, []
+    _assert_sink_allowed(spec, sink, preview)
     resolved_pairs: list[tuple[str, str]] = []
     mapping: dict[str, str] = {}
     for alias in aliases:
@@ -619,18 +648,41 @@ def _reject_leading_dash(value: str, label: str) -> str:
 def _check_os_adapter(spec: MacroSpec) -> None:
     if spec.os_adapter is None:
         return
-    if spec.os_adapter == "macos" and sys.platform != "darwin":
+    if spec.os_adapter == "macos":
+        if sys.platform == "darwin" or sys.platform.startswith("linux"):
+            return
         raise PolicyDeniedError(
             RiskTier.T2,
             preview=spec.op,
-            reason="macos adapter is only available on Darwin hosts",
+            reason=f"os adapter supports macOS and Linux (got {sys.platform!r})",
         )
-    if spec.os_adapter != "macos":
-        raise PolicyDeniedError(
-            RiskTier.T2,
-            preview=spec.op,
-            reason=f"unsupported os_adapter: {spec.os_adapter!r}",
-        )
+    if spec.os_adapter == "linux" and sys.platform.startswith("linux"):
+        return
+    raise PolicyDeniedError(
+        RiskTier.T2,
+        preview=spec.op,
+        reason=f"unsupported os_adapter: {spec.os_adapter!r}",
+    )
+
+
+def _linux_clip_get_argv() -> list[str]:
+    if shutil.which("wl-paste"):
+        return ["wl-paste", "--no-newline"]
+    if shutil.which("xclip"):
+        return ["xclip", "-selection", "clipboard", "-o"]
+    if shutil.which("xsel"):
+        return ["xsel", "--clipboard", "--output"]
+    return ["xclip", "-selection", "clipboard", "-o"]
+
+
+def _linux_clip_set_argv() -> list[str]:
+    if shutil.which("wl-copy"):
+        return ["wl-copy"]
+    if shutil.which("xclip"):
+        return ["xclip", "-selection", "clipboard", "-i"]
+    if shutil.which("xsel"):
+        return ["xsel", "--clipboard", "--input"]
+    return ["xclip", "-selection", "clipboard", "-i"]
 
 
 def _check_fs_path(ctx: _ExecCtx, raw_path: str) -> tuple[Path, Path, RiskTier]:
@@ -1689,7 +1741,7 @@ def _handle_os_app_open(ctx: _ExecCtx) -> MacroResult:
             reason=f"app {safe_name!r} not in allowed_apps",
         )
     return _run_argv(
-        ["open", "-a", safe_name],
+        ["open", "-a", safe_name] if sys.platform == "darwin" else ["xdg-open", safe_name],
         cwd=None,
         timeout=ctx.timeout,
         tier=tier,
@@ -1701,7 +1753,7 @@ def _handle_os_url_open(ctx: _ExecCtx) -> MacroResult:
     (target_url,) = ctx.parsed_args
     _refuse_secret_aliases((target_url,), ctx.vault, sink="os:url_open", preview=f"{ctx.spec.op} <url>")
     return _run_argv(
-        ["open", "--", target_url],
+        ["open", "--", target_url] if sys.platform == "darwin" else ["xdg-open", target_url],
         cwd=None,
         timeout=ctx.timeout,
         tier=ctx.spec.risk_tier,
@@ -1712,8 +1764,13 @@ def _handle_os_url_open(ctx: _ExecCtx) -> MacroResult:
 def _handle_os_reveal(ctx: _ExecCtx) -> MacroResult:
     (raw_path,) = ctx.parsed_args
     _, resolved, tier = _check_fs_path(ctx, raw_path)
+    argv = (
+        ["open", "-R", "--", str(resolved)]
+        if sys.platform == "darwin"
+        else ["xdg-open", str(resolved.parent)]
+    )
     return _run_argv(
-        ["open", "-R", "--", str(resolved)],
+        argv,
         cwd=None,
         timeout=ctx.timeout,
         tier=tier,
@@ -1723,8 +1780,12 @@ def _handle_os_reveal(ctx: _ExecCtx) -> MacroResult:
 
 def _handle_os_port(ctx: _ExecCtx) -> MacroResult:
     (port_num,) = ctx.parsed_args
+    if sys.platform.startswith("linux") and not shutil.which("lsof") and shutil.which("ss"):
+        argv = ["ss", "-ltnp", f"sport = :{port_num}"]
+    else:
+        argv = ["lsof", f"-iTCP:{port_num}", "-sTCP:LISTEN", "-n", "-P"]
     return _run_argv(
-        ["lsof", f"-iTCP:{port_num}", "-sTCP:LISTEN", "-n", "-P"],
+        argv,
         cwd=None,
         timeout=ctx.timeout,
         tier=ctx.spec.risk_tier,
@@ -1761,7 +1822,7 @@ def _handle_os_clip_get(ctx: _ExecCtx) -> MacroResult:
         reason="clipboard read is T2",
     )
     return _run_argv(
-        ["pbpaste"],
+        ["pbpaste"] if sys.platform == "darwin" else _linux_clip_get_argv(),
         cwd=None,
         timeout=ctx.timeout,
         tier=tier,
@@ -1785,7 +1846,7 @@ def _handle_os_clip_set(ctx: _ExecCtx) -> MacroResult:
         )
     _refuse_secret_aliases((payload,), ctx.vault, sink="os:clip_set", preview=f"{ctx.spec.op} <text>")
     res = _run_argv(
-        ["pbcopy"],
+        ["pbcopy"] if sys.platform == "darwin" else _linux_clip_set_argv(),
         cwd=None,
         timeout=ctx.timeout,
         tier=ctx.spec.risk_tier,
@@ -1890,6 +1951,32 @@ def _build_http_opener(
     )
 
 
+def _split_http_headers(body_raw: str | None) -> tuple[list[tuple[str, str]], str | None]:
+    """Parse optional <<<HEADERS ... >>>END_HEADERS block at start of net.http body."""
+    if body_raw is None or not body_raw.startswith("<<<HEADERS\n"):
+        return [], body_raw
+    end_marker = "\n>>>END_HEADERS"
+    idx = body_raw.find(end_marker)
+    if idx == -1:
+        raise ValueError("unclosed <<<HEADERS block (missing >>>END_HEADERS)")
+    header_block = body_raw[len("<<<HEADERS\n") : idx]
+    rest = body_raw[idx + len(end_marker) :]
+    if rest.startswith("\n"):
+        rest = rest[1:]
+    headers: list[tuple[str, str]] = []
+    for line in header_block.splitlines():
+        if not line.strip():
+            continue
+        if ":" not in line:
+            raise ValueError(f"invalid HTTP header line: {line!r}")
+        k, v = line.split(":", 1)
+        name = k.strip()
+        if not name or any(ch in name for ch in "\r\n "):
+            raise ValueError(f"invalid HTTP header name: {name!r}")
+        headers.append((name, v.strip()))
+    return headers, (rest if rest else None)
+
+
 def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
     raw_url, method_arg = ctx.parsed_args
     method = (method_arg or "GET").upper()
@@ -1900,13 +1987,24 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
     is_local = host in _LOCAL_HOSTS
     has_url_creds = parsed.username is not None or parsed.password is not None
     allowed_hosts = frozenset(h.lower() for h in ctx.config.allowed_http_hosts)
+    allowed_headers = frozenset(h.lower() for h in getattr(ctx.config, "allowed_http_headers", ()))
 
-    body_raw = ctx.body
+    parsed_headers, body_raw = _split_http_headers(ctx.body)
+    safe_preview = f"{ctx.spec.op} {method} {host or '<host>'}"
+    for hdr_name, _ in parsed_headers:
+        if hdr_name.lower() not in allowed_headers:
+            raise PolicyDeniedError(
+                RiskTier.T2,
+                preview=safe_preview,
+                reason=f"HTTP header {hdr_name!r} not in allowed_http_headers",
+                code="sink_denied",
+            )
+
     has_secret_alias = bool(
         _known_aliases_in_text(raw_url, ctx.vault)
         or (body_raw is not None and _known_aliases_in_text(body_raw, ctx.vault))
+        or any(_known_aliases_in_text(v, ctx.vault) for _, v in parsed_headers)
     )
-    safe_preview = f"{ctx.spec.op} {method} {host or '<host>'}"
 
     tier = RiskTier.T0
     if (
@@ -1915,6 +2013,7 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
         or has_secret_alias
         or has_url_creds
         or body_raw is not None
+        or parsed_headers
     ):
         tier = _require_t2(
             ctx.spec,
@@ -1934,6 +2033,7 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
     resolved_pairs: list[tuple[str, str]] = []
     final_url = raw_url
     final_body = body_raw
+    final_headers: dict[str, str] = {}
     if has_secret_alias:
         if host not in allowed_hosts:
             raise PolicyDeniedError(
@@ -1943,17 +2043,28 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
                 code="sink_denied",
             )
         sink = f"http:{host}"
-        final_url, url_pairs = _unmask_text_for_sink(raw_url, ctx.vault, sink=sink, preview=safe_preview)
+        final_url, url_pairs = _unmask_text_for_sink(
+            raw_url, ctx.vault, sink=sink, preview=safe_preview, spec=ctx.spec
+        )
         resolved_pairs.extend(url_pairs)
         if body_raw is not None:
             final_body, body_pairs = _unmask_text_for_sink(
-                body_raw, ctx.vault, sink=sink, preview=safe_preview
+                body_raw, ctx.vault, sink=sink, preview=safe_preview, spec=ctx.spec
             )
             resolved_pairs.extend(body_pairs)
+        for hdr_name, hdr_val in parsed_headers:
+            unmasked_val, hpairs = _unmask_text_for_sink(
+                hdr_val, ctx.vault, sink=sink, preview=safe_preview, spec=ctx.spec
+            )
+            final_headers[hdr_name] = unmasked_val
+            resolved_pairs.extend(hpairs)
+    else:
+        for hdr_name, hdr_val in parsed_headers:
+            final_headers[hdr_name] = hdr_val
 
     redacted_argv = _redact_argv((ctx.spec.op, method, _redact_url_creds(final_url)), resolved_pairs)
     data = final_body.encode("utf-8") if final_body is not None else None
-    req = urllib.request.Request(final_url, data=data, method=method)
+    req = urllib.request.Request(final_url, data=data, headers=final_headers, method=method)
     block_redirects = bool(resolved_pairs or has_url_creds)
     if block_redirects:
         opener = _build_http_opener(block_redirects=True)
@@ -2018,6 +2129,10 @@ def _handle_net_http(ctx: _ExecCtx) -> MacroResult:
         )
 
 
+_WC_SAFE_LONG_FLAGS = frozenset({"--lines", "--words", "--chars", "--bytes", "--max-line-length"})
+_WC_SAFE_SHORT_RE = re.compile(r"^-[Lclmw]+$")
+
+
 def _check_wc_args(ctx: _ExecCtx, rest: list[str], tier: RiskTier) -> RiskTier:
     end_of_options = False
     for arg in rest:
@@ -2025,17 +2140,18 @@ def _check_wc_args(ctx: _ExecCtx, rest: list[str], tier: RiskTier) -> RiskTier:
             if arg == "--":
                 end_of_options = True
                 continue
-            if arg.startswith("--files"):
+            if arg.startswith("-") and arg != "-":
+                if arg in _WC_SAFE_LONG_FLAGS or _WC_SAFE_SHORT_RE.fullmatch(arg):
+                    continue
+                # Strict allowlist blocks GNU abbreviations (--f/--fi/--fil/--file/--files0-from).
                 return _require_t2(
                     ctx.spec,
                     ctx.raw_args,
                     ctx.config,
                     ctx.allow_t2,
                     preview=f"{ctx.spec.op} wc {arg}",
-                    reason="wc --files0-from is not allowed at T0",
+                    reason=f"wc flag {arg!r} not in safe allowlist",
                 )
-            if arg.startswith("-") and arg != "-":
-                continue
         if arg == "-":
             continue
         _, _, inside = _resolve_for_macro(arg, ctx.config.trusted_roots)

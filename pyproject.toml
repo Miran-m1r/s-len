@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "s-len"
-version = "0.3.0"
+version = "0.4.0"
 description = "S-len (Small Language): cross-tokenizer-optimized AI DSL with safety-gated macros and deterministic privacy masking"
 requires-python = ">=3.12"
 dependencies = [
@@ -26,6 +26,9 @@ tokdsl = "tokdsl.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"tokdsl.data" = ["*.json", "*.toml", "*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
