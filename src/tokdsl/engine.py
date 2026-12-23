@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import difflib
+import hashlib
 import re
 import subprocess
 from pathlib import Path
@@ -22,7 +24,10 @@ from tokdsl.macros import (
 from tokdsl.masker import Masker
 from tokdsl.parser import Directive, ParseError, expand_defs, parse_script
 from tokdsl.session import SessionStore, prune_expired_sessions
+from tokdsl.skeleton import extract_skeleton
 from tokdsl.vault import UnknownAliasError, Vault, load_or_create_master_key
+
+_READ_CACHE_MIN_CHARS = 160
 
 _LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
 _DEFAULT_MACROS_PATH = Path(__file__).resolve().parents[2] / "spec" / "macros.toml"
@@ -477,6 +482,17 @@ class Engine:
             if not result.ok and not compressed:
                 compressed = f"err {result.exit_code}"
 
+        if spec.id == "fs.read" and result.ok and result.source_path is not None:
+            compressed = self._apply_read_cache(
+                session=session,
+                raw_path=args[0],
+                source_path=result.source_path,
+                masked_text=compressed,
+                is_whole_file=(len(args) == 1),
+                force_full=(getattr(directive, "_force_full", False)),
+                skeleton_mode=(getattr(directive, "_skeleton", False)),
+            )
+
         self._audit_entry(
             session_id=session_id,
             tool=tool_name,
@@ -488,6 +504,74 @@ class Engine:
             out_text=compressed,
         )
         return compressed
+
+    def _apply_read_cache(
+        self,
+        *,
+        session: SessionStore,
+        raw_path: str,
+        source_path: Path,
+        masked_text: str,
+        is_whole_file: bool,
+        force_full: bool,
+        skeleton_mode: bool,
+    ) -> str:
+        if not is_whole_file:
+            return masked_text
+        cache_key = str(source_path.resolve())
+        digest = hashlib.sha256(masked_text.encode("utf-8")).hexdigest()
+        line_count = len(_split_lines_strict(masked_text))
+        prev = session.get_read_cache(cache_key)
+
+        if skeleton_mode:
+            if prev is not None and prev["sha256"] == digest:
+                return f"unchanged {raw_path} ({line_count}L, slice:{prev['slice_id']}; r {raw_path} full)"
+            slice_id = session.save_slice(masked_text)
+            skel, was_skel = extract_skeleton(masked_text, raw_path)
+            session.set_read_cache(
+                cache_key,
+                digest,
+                line_count,
+                slice_id,
+                masked_text,
+                saw_full=(not was_skel),
+            )
+            if was_skel:
+                return f"{skel}\n[full {line_count}L -> slice:{slice_id}; r {raw_path} full]"
+            return masked_text
+
+        if force_full or len(masked_text) <= _READ_CACHE_MIN_CHARS:
+            slice_id = str(prev["slice_id"]) if (prev is not None and prev["sha256"] == digest) else session.save_slice(masked_text)
+            session.set_read_cache(cache_key, digest, line_count, slice_id, masked_text, saw_full=True)
+            return masked_text
+
+        if prev is not None and prev["sha256"] == digest and prev.get("saw_full", True):
+            return f"unchanged {raw_path} ({line_count}L, slice:{prev['slice_id']}; r {raw_path} full)"
+
+        prev_saw_full = bool(prev is not None and prev.get("saw_full", False))
+        slice_id = (
+            str(prev["slice_id"])
+            if (prev is not None and prev["sha256"] == digest)
+            else session.save_slice(masked_text)
+        )
+        session.set_read_cache(cache_key, digest, line_count, slice_id, masked_text, saw_full=True)
+
+        if prev is not None and prev["sha256"] != digest and prev_saw_full and isinstance(prev["masked_text"], str):
+            diff_lines = list(
+                difflib.unified_diff(
+                    _split_lines_strict(prev["masked_text"]),
+                    _split_lines_strict(masked_text),
+                    fromfile=f"a/{raw_path}",
+                    tofile=f"b/{raw_path}",
+                    lineterm="",
+                    n=1,
+                )
+            )
+            diff_text = "\n".join(diff_lines)
+            if diff_text and len(diff_text) < int(len(masked_text) * 0.6):
+                return f"changed {raw_path} ({prev['line_count']}L->{line_count}L, slice:{slice_id})\n{diff_text}"
+
+        return masked_text
 
     def execute(
         self,
@@ -544,6 +628,57 @@ class Engine:
             if meta_out is not None:
                 outputs.append(meta_out)
                 continue
+
+            if item.op == "sk":
+                read_spec = self.macros.get("r")
+                if read_spec is None or item.body is not None or len(expanded_args) != 1:
+                    out = f"err bad_line:{item.line_no} sk requires <path>"
+                    outputs.append(out)
+                    self._audit_entry(
+                        session_id=session_id,
+                        tool=tool_name,
+                        op="sk",
+                        redacted_argv=(),
+                        tier="T0",
+                        exit_code=2,
+                        raw_text=out,
+                        out_text=out,
+                    )
+                    continue
+                skel_dir = Directive(item.line_no, "r", expanded_args, None)
+                object.__setattr__(skel_dir, "_skeleton", True)
+                object.__setattr__(skel_dir, "_force_full", False)
+                outputs.append(
+                    self._execute_macro_directive(
+                        read_spec,
+                        skel_dir,
+                        expanded_args,
+                        session,
+                        allow_t2=allow_t2,
+                        session_id=session_id,
+                        tool_name=tool_name,
+                    )
+                )
+                continue
+
+            if item.op == "r" and len(expanded_args) == 2 and expanded_args[1] == "full":
+                read_spec = self.macros.get("r")
+                if read_spec is not None:
+                    full_dir = Directive(item.line_no, "r", (expanded_args[0],), None)
+                    object.__setattr__(full_dir, "_force_full", True)
+                    object.__setattr__(full_dir, "_skeleton", False)
+                    outputs.append(
+                        self._execute_macro_directive(
+                            read_spec,
+                            full_dir,
+                            (expanded_args[0],),
+                            session,
+                            allow_t2=allow_t2,
+                            session_id=session_id,
+                            tool_name=tool_name,
+                        )
+                    )
+                    continue
 
             spec = self.macros.get(item.op)
             if spec is None:

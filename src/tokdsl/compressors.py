@@ -59,6 +59,28 @@ _DIFF_HEADER_RE = re.compile(
     r'^diff --git (?:"(a/[^"]+)"|(a/\S+))\s+(?:"(b/[^"]+)"|(b/\S+))\s*$'
 )
 _DIFF_INDEX_RE = re.compile(r"^index [0-9a-fA-F]+\.\.[0-9a-fA-F]+(?: \d+)?\s*$")
+_LOCKFILE_BASENAMES: frozenset[str] = frozenset(
+    {
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lockb",
+        "uv.lock",
+        "poetry.lock",
+        "Pipfile.lock",
+        "Cargo.lock",
+        "go.sum",
+        "composer.lock",
+        "Gemfile.lock",
+    }
+)
+_GENERATED_SUFFIXES: tuple[str, ...] = (".min.js", ".min.css", ".map", ".svg")
+
+
+def _is_generated_diff_path(path: str) -> bool:
+    rel = path.removeprefix("a/").removeprefix("b/")
+    base = rel.rsplit("/", 1)[-1]
+    return base in _LOCKFILE_BASENAMES or base.endswith(_GENERATED_SUFFIXES)
 
 _PY_FRAME_RE = re.compile(
     r'^\s*File "(?P<path>[^"]+)", line (?P<line>\d+)(?:, in (?P<fn>.+))?\s*$'
@@ -596,6 +618,25 @@ def _compress_diff(
     in_hunk = False
     truncated = False
     current_headers: set[str] = set()
+    skip_section: list[str] | None = None
+    skip_adds = 0
+    skip_dels = 0
+    skip_path = ""
+
+    def _flush_skip() -> None:
+        nonlocal skip_section, skip_adds, skip_dels, skip_path, truncated
+        if skip_section is not None:
+            marker = _slice_marker(
+                f"lockfile/gen +{skip_adds}/-{skip_dels}",
+                session,
+                "\n".join(skip_section),
+            )
+            out.append(f"  {skip_path}: {marker}")
+            skip_section = None
+            skip_adds = 0
+            skip_dels = 0
+            skip_path = ""
+            truncated = True
 
     def _flush_hunk() -> None:
         nonlocal truncated, hunk_lines
@@ -610,11 +651,25 @@ def _compress_diff(
         header_match = _DIFF_HEADER_RE.match(line)
         if header_match is not None:
             _flush_hunk()
+            _flush_skip()
             in_hunk = False
             old_path = header_match.group(1) or header_match.group(2)
             new_path = header_match.group(3) or header_match.group(4)
             current_headers = {old_path, new_path}
             out.append(_fold_roots(line, roots))
+            if _is_generated_diff_path(new_path) or _is_generated_diff_path(old_path):
+                skip_section = [line]
+                skip_adds = 0
+                skip_dels = 0
+                skip_path = new_path.removeprefix("b/")
+            continue
+
+        if skip_section is not None:
+            skip_section.append(line)
+            if line.startswith("+") and not line.startswith("+++ "):
+                skip_adds += 1
+            elif line.startswith("-") and not line.startswith("--- "):
+                skip_dels += 1
             continue
 
         if _DIFF_INDEX_RE.match(line):
@@ -647,6 +702,7 @@ def _compress_diff(
         out.append(_fold_roots(line, roots))
 
     _flush_hunk()
+    _flush_skip()
     if truncated:
         out.append(_slice_marker("full", session, raw))
     return "\n".join(out)

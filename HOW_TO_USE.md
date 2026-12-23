@@ -86,6 +86,25 @@ Compact a long agent transcript or tool log deterministically (preserving `$xx` 
 s-len compact --root /path/to/your-repo --session dev1 --stats < transcript.txt
 ```
 
+Trim harmless EN/TR politeness or assistant filler (zero API cost; preserves code blocks, negations, constraints, `file:line`, and `$xx` aliases):
+
+```bash
+s-len trim --mode in --stats <<< "Could you please fix auth.py without changing \$ab? Thanks in advance!"
+s-len trim --mode out --lang auto --stats < assistant_reply.txt
+```
+
+Use [`TERSE.md`](TERSE.md) (~45 tokens) alongside [`SKILL.md`](SKILL.md) to reduce expensive model output tokens at generation time.
+
+Read large files safely with AST/signature skeletons and hash-based caching:
+
+```bash
+# Returns signatures + exact line ranges for >=80-line Python/JS/TS files (full text for smaller files)
+s-len exec --root /path/to/your-repo 'sk src/billing.py'
+
+# Subsequent whole-file reads return `unchanged` or a compact `changed` diff; force full body anytime:
+s-len exec --root /path/to/your-repo 'r src/billing.py full'
+```
+
 Mask sensitive text from stdin without executing a macro:
 
 ```bash

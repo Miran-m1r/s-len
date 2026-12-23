@@ -13,6 +13,7 @@ from tokdsl.compressors import (
     _split_lines,
     compress_output,
 )
+from tokdsl.fluff import trim_assistant_fluff
 from tokdsl.masker import strip_ansi
 from tokdsl.session import SessionStore
 
@@ -46,7 +47,10 @@ def _compact_paragraph(
     for line in lines:
         if _ENVELOPE_NOISE_RE.match(line) and not _MUST_KEEP_RE.search(line):
             continue
-        cleaned = _fold_ids(_fold_timestamps(_fold_roots(line.rstrip(), roots)))
+        cleaned_fluff = trim_assistant_fluff(line)
+        if not cleaned_fluff.strip():
+            continue
+        cleaned = _fold_ids(_fold_timestamps(_fold_roots(cleaned_fluff.rstrip(), roots)))
         processed.append(cleaned)
 
     if not processed:

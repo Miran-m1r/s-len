@@ -279,6 +279,18 @@ class SessionStore:
                     )
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS read_cache (
+                        path TEXT PRIMARY KEY,
+                        sha256 TEXT NOT NULL,
+                        line_count INTEGER NOT NULL,
+                        slice_id TEXT NOT NULL,
+                        masked_text TEXT NOT NULL,
+                        saw_full INTEGER NOT NULL DEFAULT 1
+                    )
+                    """
+                )
         finally:
             conn.close()
             self._chmod_sidecars()
@@ -347,6 +359,47 @@ class SessionStore:
             return None
         lines = row[0].splitlines()
         return "\n".join(lines[start - 1 : end])
+
+    def get_read_cache(self, path_key: str) -> dict[str, str | int | bool] | None:
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT sha256, line_count, slice_id, masked_text, saw_full FROM read_cache WHERE path = ?",
+                (path_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "sha256": row[0],
+            "line_count": int(row[1]),
+            "slice_id": row[2],
+            "masked_text": row[3],
+            "saw_full": bool(row[4]),
+        }
+
+    def set_read_cache(
+        self,
+        path_key: str,
+        sha256: str,
+        line_count: int,
+        slice_id: str,
+        masked_text: str,
+        *,
+        saw_full: bool = True,
+    ) -> None:
+        with self._db() as conn:
+            conn.execute(
+                """
+                INSERT INTO read_cache (path, sha256, line_count, slice_id, masked_text, saw_full)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    sha256 = excluded.sha256,
+                    line_count = excluded.line_count,
+                    slice_id = excluded.slice_id,
+                    masked_text = excluded.masked_text,
+                    saw_full = excluded.saw_full
+                """,
+                (path_key, sha256, line_count, slice_id, masked_text, 1 if saw_full else 0),
+            )
 
     def prune_expired(self) -> int:
         return prune_expired_sessions(

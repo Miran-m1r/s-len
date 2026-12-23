@@ -133,6 +133,34 @@ def _cmd_compact(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_trim(args: argparse.Namespace) -> int:
+    from tokdsl.fluff import trim_assistant_fluff, trim_input
+
+    raw = sys.stdin.read()
+    out = raw
+    if args.mode in ("in", "both"):
+        out = trim_input(out, lang=args.lang)
+    if args.mode in ("out", "both"):
+        out = trim_assistant_fluff(out, lang=args.lang)
+    if args.stats:
+        from tokdsl.tokenizer_bench import load_scorers
+
+        scorers = load_scorers(use_hf=False)
+        parts: list[str] = []
+        for name in ("o200k_base", "ctok_4.7"):
+            fn = scorers.get(name)
+            if fn is None:
+                continue
+            r_tok = fn(raw)
+            c_tok = fn(out)
+            pct = ((r_tok - c_tok) / r_tok * 100.0) if r_tok > 0 else 0.0
+            parts.append(f"{name}: {r_tok} -> {c_tok} ({-pct:+.1f}%)")
+        if parts:
+            print("trim " + " | ".join(parts), file=sys.stderr)
+    _write_line_output(out)
+    return 0
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     if args.tail <= 0:
         print("--tail must be a positive integer", file=sys.stderr)
@@ -228,6 +256,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_compact.add_argument("--stats", action="store_true", help="Print token stats to stderr")
     _add_config_args(p_compact, with_roots=True, with_session=True, default_session="default")
     p_compact.set_defaults(func=_cmd_compact)
+
+    p_trim = sub.add_parser(
+        "trim",
+        help="Strip EN/TR politeness/filler wrappers from stdin without losing meaning",
+    )
+    p_trim.add_argument("--lang", choices=("auto", "en", "tr"), default="auto")
+    p_trim.add_argument("--mode", choices=("in", "out", "both"), default="in")
+    p_trim.add_argument("--stats", action="store_true", help="Print token stats to stderr")
+    p_trim.set_defaults(func=_cmd_trim)
 
     p_mask = sub.add_parser("mask", help="Mask secrets read from stdin")
     p_mask.add_argument("--source", default=None, metavar="PATH")

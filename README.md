@@ -35,6 +35,9 @@ S-len intentionally targets **commands, structured outputs, repeated paths (`@a`
 - **Zero-dependency stdio MCP server:** Exposes exactly 3 minimal tools: `x(s)`, `x2(s)`, and `h(topic?)`.
 - **Universal `auto` compressor (v0.2):** `s-len wrap` and `raw.run` automatically detect and compress `git diff`, test suites (with long `pytest` banner stripping), tracebacks, compiler/linter diagnostics (`mypy`/`ruff`/`tsc`/`eslint`/`rustc`), package installs (`pip`/`npm`/`cargo`), containers (`docker`/`kubectl`), `ls -la` listings, CLI/SQL tables, uniform `JSON` arrays, and generic verbose logs (ANSI, timestamps, UUIDs, long hex digests, `[xN]` dedup, and lossless `slice:<id>` archiving).
 - **Zero-API-cost context compaction (`s-len compact`, v0.2):** Deterministically compacts long agent transcripts and tool logs while preserving opaque `$xx` secret aliases, `@a` session defs, `err ` codes, `file:line` references, and `slice:<id>` markers.
+- **Adaptive AST skeleton & read cache (v0.3):** `sk path` extracts Python AST / JS-TS signatures with exact line ranges (`>= 80` lines only; smaller files return full text to prevent wasted re-reads). Whole-file `r path` tracks `saw_full` + SHA-256 of masked content, returning `unchanged` or compact `changed` unified diffs while keeping `r path full` and `slice:<id>` always available.
+- **Lockfile / generated-file diff summarization (v0.3):** Collapses `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `Cargo.lock`, `go.sum`, `*.min.js`, `*.map`, and `*.svg` diffs to `lockfile/gen +A/-D [-> slice:<id>]` while preserving every real source-code line.
+- **Rule-based EN/TR fluff trimmer & terse output profile (v0.3):** `s-len trim` (`--lang auto|en|tr`, `--mode in|out|both`) removes harmless politeness/filler wrappers while strictly protecting code blocks, negations, constraints, `file:line`, `@a`, and `$xx` aliases. Optional [`TERSE.md`](TERSE.md) cuts expensive output tokens at generation time; `s-len compact` auto-strips past assistant boilerplate.
 - **Redacted JSONL audit log:** Every call is logged with `0600` permissions and scrubbed arguments/output.
 
 ---
@@ -100,6 +103,19 @@ Measured offline on realistic developer command outputs (`tests/fixtures/`, stan
 | `kubectl_get.txt` | 261 → 221 | 301 → 283 | **-15.3%** |
 | `ruff_mypy.txt` | 117 → 115 | 167 → 155 | **-1.7%** |
 
+### 4. Multi-Turn Project Comprehension & Anti-Hallucination Eval (v0.3, Live OpenAI API)
+
+4 continuous stages on a multi-file synthetic project (`billing.py` 180L, `auth.py` 140L, `config.py` 35L, plus 120-entry `package-lock.json` diff): (1) read & explain constants/methods, (2) edit `billing.py` + re-check *unchanged* `auth.py`, (3) re-read `billing.py` post-edit + recall untouched fields, (4) inspect `git diff` with giant lockfile churn.
+
+| Model | Mode | Stage Accuracy | Tool Calls | Output Tokens | Total Tokens | Savings vs Baseline |
+| --- | --- | :---: | :---: | ---: | ---: | :---: |
+| `gpt-5.4-mini` | `baseline` | 4/4 | 9 | 673 | 48,725 | — |
+| `gpt-5.4-mini` | `v03` | **4/4** | 8 | 553 (**+17.8%**) | **39,483** | **+19.0%** |
+| `gpt-5.4-mini` | `v03` + `TERSE.md` + `trim` | **4/4** | **7** | **503 (+25.3%)** | **38,935** | **+20.1%** |
+| `gpt-4.1-mini` | `baseline` | 4/4 | 9 | 660 | 47,951 | — |
+| `gpt-4.1-mini` | `v03` | **4/4** | 12 | 683 | **21,670** | **+54.8%** |
+| `gpt-4.1-mini` | `v03` + `TERSE.md` + `trim` | **4/4** | 9 | **628 (+4.8%)** | **35,662** | **+25.6%** |
+
 ---
 
 ## Documentation
@@ -122,7 +138,7 @@ spec/tokens.json        Cross-tokenizer opcode & alias matrix
 spec/macros.toml        Declarative argv macro definitions
 spec/config.example.toml Example user config
 src/tokdsl/             Core runtime (engine, parser, vault, masker, macros, compressors, audit, mcp_server, cli, benchmark)
-tests/                  137 unit, integration, safety, and benchmark-gate tests
+tests/                  144 unit, integration, safety, and benchmark-gate tests
 ```
 
 ---

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "s-len"
-version = "0.2.0"
+version = "0.3.0"
 description = "S-len (Small Language): cross-tokenizer-optimized AI DSL with safety-gated macros and deterministic privacy masking"
 requires-python = ">=3.12"
 dependencies = [
