@@ -8,7 +8,6 @@ import os
 import re
 import shlex
 import shutil
-import shutil
 import stat
 import subprocess
 import sys
@@ -792,6 +791,7 @@ def _handle_fs_write(ctx: _ExecCtx) -> MacroResult:
         ctx.vault,
         sink=f"file:{resolved}",
         preview=f"{ctx.spec.op} {raw_path}",
+        spec=ctx.spec,
     )
     payload = content.encode("utf-8")
     try:
@@ -850,8 +850,8 @@ def _handle_fs_patch(ctx: _ExecCtx) -> MacroResult:
     _check_env_unknown_aliases(candidate, resolved, (old_raw, new_raw), ctx.vault)
     sink = f"file:{resolved}"
     preview = f"{ctx.spec.op} {raw_path}"
-    old_text, _ = _unmask_text_for_sink(old_raw, ctx.vault, sink=sink, preview=preview)
-    new_text, _ = _unmask_text_for_sink(new_raw, ctx.vault, sink=sink, preview=preview)
+    old_text, _ = _unmask_text_for_sink(old_raw, ctx.vault, sink=sink, preview=preview, spec=ctx.spec)
+    new_text, _ = _unmask_text_for_sink(new_raw, ctx.vault, sink=sink, preview=preview, spec=ctx.spec)
 
     data, err = _read_regular_file_bytes(resolved)
     if data is None:
@@ -1951,6 +1951,10 @@ def _build_http_opener(
     )
 
 
+_HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+_HTTP_FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding"})
+
+
 def _split_http_headers(body_raw: str | None) -> tuple[list[tuple[str, str]], str | None]:
     """Parse optional <<<HEADERS ... >>>END_HEADERS block at start of net.http body."""
     if body_raw is None or not body_raw.startswith("<<<HEADERS\n"):
@@ -1964,6 +1968,7 @@ def _split_http_headers(body_raw: str | None) -> tuple[list[tuple[str, str]], st
     if rest.startswith("\n"):
         rest = rest[1:]
     headers: list[tuple[str, str]] = []
+    seen_lower: set[str] = set()
     for line in header_block.splitlines():
         if not line.strip():
             continue
@@ -1971,9 +1976,18 @@ def _split_http_headers(body_raw: str | None) -> tuple[list[tuple[str, str]], st
             raise ValueError(f"invalid HTTP header line: {line!r}")
         k, v = line.split(":", 1)
         name = k.strip()
-        if not name or any(ch in name for ch in "\r\n "):
+        if not _HTTP_HEADER_NAME_RE.fullmatch(name):
             raise ValueError(f"invalid HTTP header name: {name!r}")
-        headers.append((name, v.strip()))
+        low = name.lower()
+        if low in _HTTP_FORBIDDEN_HEADERS:
+            raise ValueError(f"HTTP header override forbidden: {name!r}")
+        if low in seen_lower:
+            raise ValueError(f"duplicate HTTP header: {name!r}")
+        val = v.strip()
+        if any(ch in val for ch in "\r\n\x00"):
+            raise ValueError(f"invalid control character in HTTP header {name!r}")
+        seen_lower.add(low)
+        headers.append((name, val))
     return headers, (rest if rest else None)
 
 

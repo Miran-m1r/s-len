@@ -185,3 +185,66 @@ def test_cli_init_claude_dry_run_and_hook_pre(tmp_path: Path):
     assert pre_proc.returncode == 0
     reply = json.loads(pre_proc.stdout)
     assert reply["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_v04_review_regressions(tmp_path: Path):
+    # 1. Oversized gzip blob with secret at byte 0 MUST be redacted; non-boundary x_H4sI caught.
+    eng, repo, _ = _make_engine(tmp_path, extra_toml="mask_pii = true\n")
+    secret = "sk-proj-oversizedGzipSecret999999"
+    env_file = repo / ".env"
+    env_file.write_text(f"API_KEY={secret}\n", encoding="utf-8")
+    eng.execute(f"r {env_file}", session_id="rv4")
+
+    big_gz = base64.b64encode(gzip.compress(secret.encode() + b" " * 70000)).decode("ascii")
+    out_gz = eng.masker.scrub_output(f"x_{big_gz}")
+    assert big_gz not in out_gz and "[REDACTED:" in out_gz
+
+    # 2. _mask_pii MUST NOT corrupt $ab@acme.io, git@github.com:org/repo, version=1.2.3.4, or 100.64.0.1
+    pii_edge = "$ab@acme.io git@github.com:org/repo.git version=1.2.3.4 cgnat=100.64.0.1 pub=8.8.4.4"
+    pii_edge_out = eng.masker.mask_text(pii_edge)
+    assert "$ab@acme.io" in pii_edge_out
+    assert "git@github.com:org/repo.git" in pii_edge_out
+    assert "version=1.2.3.4" in pii_edge_out
+    assert "100.64.0.1" in pii_edge_out
+    assert "8.8.4.4" not in pii_edge_out
+
+    # 3. PreToolUse catches $(cat .env), newline-chained commands, /usr/bin/cat, env -0, relative .ssh/config
+    for cmd in (
+        "echo $(cat .env)",
+        "echo `cat .env`",
+        "cat .env; true",
+        "echo hi\ncat .env",
+        "/usr/bin/cat .env",
+        "env -0",
+        "source .env && echo ok",
+    ):
+        assert evaluate_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": cmd}}) is not None, cmd
+    assert evaluate_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": ".ssh/config"}}) is not None
+
+    # 4. build_claude_settings idempotent with alternate/quoted command and null mcpServers
+    s1 = build_claude_settings({"mcpServers": None, "hooks": None}, root=repo, command="/opt/my tools/s-len")
+    s2 = build_claude_settings(s1, root=repo, command="/opt/my tools/s-len")
+    assert len(s2["hooks"]["PreToolUse"]) == 1 and len(s2["hooks"]["PostToolUse"]) == 1
+
+    # 5. _cmd_init rejects symlinked settings.json
+    claude_dir = repo / ".claude"
+    claude_dir.mkdir()
+    real_target = tmp_path / "target.json"
+    real_target.write_text("{}", encoding="utf-8")
+    (claude_dir / "settings.json").symlink_to(real_target)
+    sym_proc = subprocess.run(
+        [sys.executable, "-m", "tokdsl.cli", "init", "claude", "--root", str(repo)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
+        timeout=15,
+    )
+    assert sym_proc.returncode != 0
+
+    # 6. _split_http_headers rejects null bytes, duplicate case-insensitive keys, and Host override
+    with pytest.raises(ValueError):
+        _split_http_headers("<<<HEADERS\nAuthorization: ok\x00evil\n>>>END_HEADERS")
+    with pytest.raises(ValueError):
+        _split_http_headers("<<<HEADERS\nAuthorization: a\nauthorization: b\n>>>END_HEADERS")
+    with pytest.raises(ValueError):
+        _split_http_headers("<<<HEADERS\nHost: evil.com\n>>>END_HEADERS")

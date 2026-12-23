@@ -157,7 +157,7 @@ Example MCP config JSON (works with Claude Code, Antigravity, Codex, and other s
 
 ### Hybrid Claude Code Hook Setup (v0.4)
 
-Protect against accidental direct reads of `.env` / `.pem` / `~/.ssh` / `printenv` and automatically scrub/compress noisy `Bash` output:
+Protect against accidental direct reads of `.env` / `.pem` / `~/.ssh` / `printenv` (heuristic defense-in-depth via `PreToolUse`) and append masked/compressed summaries for noisy `Bash` output via `PostToolUse` `additionalContext` *(note: Claude Code's `PostToolUse` does not mutate the raw `tool_response`)*:
 
 ```bash
 # Project-local .claude/settings.json (merges idempotently; add --global for ~/.claude/settings.json)

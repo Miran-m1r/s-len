@@ -13,26 +13,27 @@ from tokdsl.compressors import compress_output
 from tokdsl.masker import is_env_file
 
 _ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template", ".dist")
-_SECRET_PATH_PARTS = (
-    "/.ssh/",
-    "/.aws/credentials",
-    "/.netrc",
-    "/id_rsa",
-    "/id_ed25519",
-    "/id_ecdsa",
-    "/credentials.json",
-)
-_SECRET_EXTS = (".pem", ".key", ".p12", ".pfx")
-_BASH_SECRET_CMD_RE = re.compile(
-    r"(?:^|[;&|]\s*|\$\()\s*(?:printenv\b|env\s*(?:$|[|;&>])|"
-    r"(?:cat|head|tail|less|more|sed|awk|grep|rg|bat|strings|base64|xxd|od)\b[^\n;|&]*(?:"
-    r"(?:^|[\s/'\"=])\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[\s/'\"])|"
-    r"\.(?:pem|key|p12|pfx)(?=$|[\s/'\"])|"
-    r"~/\.ssh|/\.ssh/|id_rsa|id_ed25519|\.aws/credentials|\.netrc))",
+_SECRET_PATH_RE = re.compile(
+    r"(?:^|/)\.ssh/|/\.aws/credentials$|(?:^|/)\.aws/credentials$|(?:^|/)\.netrc$|"
+    r"(?:^|/)id_rsa$|(?:^|/)id_ed25519$|(?:^|/)id_ecdsa$|(?:^|/)credentials\.json$",
     re.IGNORECASE,
 )
-_ENV_REF_IN_CMD_RE = re.compile(r"(?:^|[\s/'\"=])(\.env(?:\.[A-Za-z0-9_-]+)?)(?=$|[\s/'\"])", re.IGNORECASE)
-_MARKER = "s-len hook"
+_SECRET_EXTS = (".pem", ".key", ".p12", ".pfx")
+_CMD_OPT_BIN_RE = r"(?:/(?:usr|opt|bin|sbin)(?:/[A-Za-z0-9._-]+)*/)?"
+_BASH_SECRET_CMD_RE = re.compile(
+    rf"(?:^|[;&|\n`]\s*|\$\(\s*){_CMD_OPT_BIN_RE}(?:"
+    r"printenv\b|"
+    r"env(?:\s+-[A-Za-z0-9]+)*\s*(?:$|[|;&>\n`)])|"
+    r"(?:source|\.)\s+[^\n;|&`)]*\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[\s/'\"`);|&`])|"
+    r"(?:cat|head|tail|less|more|sed|awk|grep|rg|bat|strings|base64|xxd|od|cp|mv|scp|curl)\b[^\n;|&`)]*(?:"
+    r"(?:^|[\s/'\"=])\.env(?:rc|\.[A-Za-z0-9_-]+)?(?=$|[\s/'\"`);|&`])|"
+    r"\.(?:pem|key|p12|pfx)(?=$|[\s/'\"`);|&`])|"
+    r"(?:~/|^|[\s/'\"=])\.ssh/|id_rsa|id_ed25519|\.aws/credentials|\.netrc))",
+    re.IGNORECASE,
+)
+_ENV_REF_IN_CMD_RE = re.compile(
+    r"(?:^|[\s/'\"=])(\.env(?:\.[A-Za-z0-9_-]+)?)(?=$|[\s/'\"`);|&`])", re.IGNORECASE
+)
 
 
 def _is_secret_path(raw_path: str) -> str | None:
@@ -52,9 +53,8 @@ def _is_secret_path(raw_path: str) -> str | None:
     low = expanded.lower()
     if any(low.endswith(ext) for ext in _SECRET_EXTS):
         return f"private key/certificate ({p.name})"
-    for part in _SECRET_PATH_PARTS:
-        if part in low or low.endswith(part.lstrip("/")):
-            return f"sensitive credential path ({part.strip('/')})"
+    if _SECRET_PATH_RE.search(expanded):
+        return f"sensitive credential path ({p.name})"
     return None
 
 
@@ -133,7 +133,11 @@ def process_post_tool_use(payload: dict[str, Any], engine: Any) -> dict[str, Any
 
     masked = engine.masker.mask_text(raw, source_path=None)
     safe = engine.masker.scrub_output(masked)
-    had_secret = safe != raw and ("$" in safe)
+    had_secret = (safe != raw) and (
+        bool(engine.vault.find_aliases_in_text(safe))
+        and not bool(engine.vault.find_aliases_in_text(raw))
+        or "[REDACTED:" in safe
+    )
     compressed = compress_output(
         safe,
         "auto",
@@ -166,18 +170,24 @@ def build_claude_settings(
     merged: dict[str, Any] = json.loads(json.dumps(existing or {}))
     root_str = str(Path(root).expanduser().resolve())
 
-    mcp = merged.setdefault("mcpServers", {})
+    mcp = merged.get("mcpServers")
+    if not isinstance(mcp, dict):
+        mcp = {}
+        merged["mcpServers"] = mcp
     mcp["s-len"] = {
         "command": command,
         "args": ["mcp", "--root", root_str],
     }
 
-    hooks = merged.setdefault("hooks", {})
+    hooks = merged.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+        merged["hooks"] = hooks
     for event, subcmd, matcher in (
         ("PreToolUse", "pre", "Read|Bash|Grep"),
         ("PostToolUse", "post", "Bash"),
     ):
-        entries = hooks.setdefault(event, [])
+        entries = hooks.get(event)
         if not isinstance(entries, list):
             entries = []
             hooks[event] = entries
@@ -185,8 +195,8 @@ def build_claude_settings(
         already = any(
             isinstance(entry, dict)
             and any(
-                isinstance(h, dict) and _MARKER in str(h.get("command", "")) and f"hook {subcmd}" in str(h.get("command", ""))
-                for h in entry.get("hooks", [])
+                isinstance(h, dict) and str(h.get("command", "")) == hook_cmd
+                for h in (entry.get("hooks") if isinstance(entry.get("hooks"), list) else [])
             )
             for entry in entries
         )

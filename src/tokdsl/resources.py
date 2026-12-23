@@ -27,11 +27,13 @@ def read_resource_text(name: str) -> str:
 
 
 def resource_path(name: str) -> Path:
-    """Return a filesystem Path for a bundled resource when available."""
+    """Return a filesystem Path for a bundled resource when directly backed on disk."""
+    pkg_file = resources.files("tokdsl.data").joinpath(name)
+    if pkg_file.is_file():
+        candidate = Path(str(pkg_file))
+        if candidate.is_file():
+            return candidate
     fallback = _FALLBACK_PATHS.get(name)
     if fallback is not None and fallback.is_file():
         return fallback
-    pkg_file = resources.files("tokdsl.data").joinpath(name)
-    if pkg_file.is_file():
-        return Path(str(pkg_file))
-    raise FileNotFoundError(f"Bundled resource not found: {name}")
+    raise FileNotFoundError(f"Bundled resource not found or zip-only (use read_resource_text): {name}")

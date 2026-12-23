@@ -34,9 +34,7 @@ _HKDF_AEAD_INFO = b"tokdsl-aead"
 _MAX_ALIAS_LEN = 32
 _COLLISION_TRIES_PER_LEN = 8
 _OPEN_MAX_RETRIES = 8
-from tokdsl.resources import read_resource_text, resource_path
-
-_DEFAULT_TOKENS_SPEC_PATH = resource_path("tokens.json")
+from tokdsl.resources import read_resource_text
 
 
 class UnmaskDeniedError(PermissionError):

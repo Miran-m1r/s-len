@@ -267,10 +267,10 @@ def _encoded_variants(value: str) -> tuple[str, ...]:
 
 
 _MAX_GZIP_DECOMPRESS_BYTES = 65536
-_B64_GZIP_RE = re.compile(r"\bH4sI[A-Za-z0-9+/=_-]{16,}")
+_B64_GZIP_RE = re.compile(r"(?<![A-Za-z0-9+/])H4sI[A-Za-z0-9+/=_-]{16,}")
 _HOME_DIR_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)")
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+$:-])[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b(?!:)")
+_IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _SAFE_EMAIL_DOMAINS = frozenset({"example.com", "example.org", "example.net", "test.local", "localhost"})
 
 
@@ -282,18 +282,25 @@ def _scrub_b64_gzip_blobs(text: str, secrets: list[tuple[str, str]]) -> str:
     def _check_blob(match: re.Match[str]) -> str:
         blob = match.group(0)
         padded = blob + ("=" * ((4 - len(blob) % 4) % 4))
+        oversized = False
         try:
             compressed = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=False)
             with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as gz:
                 data = gz.read(_MAX_GZIP_DECOMPRESS_BYTES + 1)
             if len(data) > _MAX_GZIP_DECOMPRESS_BYTES:
-                return blob
+                oversized = True
+                data = data[:_MAX_GZIP_DECOMPRESS_BYTES]
             decoded = data.decode("utf-8", errors="ignore")
         except Exception:
             return blob
         for alias, value in secrets:
-            if len(value) >= _MIN_ENCODED_SCRUB_LEN and value in decoded:
-                return f"[REDACTED:{alias}]"
+            if len(value) < _MIN_ENCODED_SCRUB_LEN:
+                continue
+            for variant in _encoded_variants(value):
+                if variant in decoded:
+                    return f"[REDACTED:{alias}]"
+        if oversized:
+            return "[REDACTED:oversized_gzip]"
         return blob
 
     return _B64_GZIP_RE.sub(_check_blob, text)
@@ -304,8 +311,9 @@ def _is_public_ipv4(raw_ip: str) -> bool:
         ip = ipaddress.IPv4Address(raw_ip)
     except ValueError:
         return False
-    if ip.is_loopback or ip.is_private or ip.is_unspecified or ip.is_multicast or ip.is_link_local or ip.is_reserved:
+    if not ip.is_global:
         return False
+    # Exempt RFC 5737 TEST-NET documentation ranges.
     if any(
         ip in ipaddress.IPv4Network(net)
         for net in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
@@ -565,8 +573,12 @@ class Masker:
 
     def _mask_pii(self, text: str, *, origin_path: str | None) -> str:
         out = _HOME_DIR_RE.sub("~/", text)
+        prefix = self._vault.alias_prefix
 
         def _mask_email(match: re.Match[str]) -> str:
+            start = match.start()
+            if start > 0 and out[start - 1] == prefix:
+                return match.group(0)
             domain = match.group(1).lower()
             if domain in _SAFE_EMAIL_DOMAINS:
                 return match.group(0)
@@ -575,6 +587,9 @@ class Masker:
         def _mask_ip(match: re.Match[str]) -> str:
             raw_ip = match.group(0)
             if not _is_public_ipv4(raw_ip):
+                return raw_ip
+            ctx_left = out[max(0, match.start() - 12) : match.start()].lower()
+            if any(tok in ctx_left for tok in ("version=", "version:", "ver=", "==")):
                 return raw_ip
             return self._vault.mask_value(raw_ip, "ip", origin_path=origin_path)
 

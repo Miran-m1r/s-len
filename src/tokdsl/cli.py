@@ -197,8 +197,18 @@ def _cmd_init(args: argparse.Namespace) -> int:
         else root / ".claude" / "settings.json"
     )
     existing: dict = {}
+    if settings_path.parent.is_symlink():
+        raise PermissionError(f"Claude settings dir must not be a symlink: {settings_path.parent}")
+    if settings_path.is_symlink():
+        raise PermissionError(f"Claude settings file must not be a symlink: {settings_path}")
     if settings_path.exists():
-        existing = json.loads(settings_path.read_text(encoding="utf-8"))
+        try:
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in {settings_path}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Expected JSON object in {settings_path}")
+        existing = loaded
     merged = build_claude_settings(existing, root=root, command=args.command)
     rendered = json.dumps(merged, indent=2) + "\n"
     if args.dry_run:
@@ -206,8 +216,17 @@ def _cmd_init(args: argparse.Namespace) -> int:
         sys.stdout.flush()
         return 0
     settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(rendered, encoding="utf-8")
-    os.chmod(settings_path, 0o600)
+    fd = os.open(settings_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     print(f"ok init claude -> {settings_path}")
     return 0
 

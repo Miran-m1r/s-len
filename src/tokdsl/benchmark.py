@@ -17,15 +17,13 @@ from tokdsl.compressors import compress_output
 from tokdsl.config import load_config
 from tokdsl.engine import Engine
 from tokdsl.mcp_server import TOOLS
-from tokdsl.resources import read_resource_text, resource_path
+from tokdsl.resources import read_resource_text
 from tokdsl.session import SessionStore
 from tokdsl.tokenizer_bench import Scorer, load_scorers
 
 TURNS: tuple[int, ...] = (1, 3, 5, 10, 25, 50)
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_FIXTURES_DIR = _REPO_ROOT / "tests" / "fixtures"
-_SKILL_MD_PATH = resource_path("SKILL.md")
-
 _ENV_SECRET_KEYS: frozenset[str] = frozenset(
     {"OPENAI_API_KEY", "GITHUB_TOKEN", "DATABASE_URL", "SESSION_SECRET"}
 )
