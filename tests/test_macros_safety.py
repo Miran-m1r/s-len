@@ -499,7 +499,9 @@ def test_git_ship_clipboard_get_env_names_and_http_policy(tmp_path: Path, monkey
         calls.append((list(argv), kwargs))
         assert kwargs.get("shell") is False
         assert "timeout" in kwargs
-        if argv[0] == "pbpaste":
+        if argv[0] in ("pbpaste", "wl-paste", "xclip", "xsel") or (
+            len(argv) > 1 and "Get-Clipboard" in argv[-1]
+        ):
             return subprocess.CompletedProcess(argv, 0, f"token={secret}\n", "")
         return subprocess.CompletedProcess(argv, 0, "ok\n", "")
 
@@ -1136,7 +1138,7 @@ def test_fs_cp_blocks_destination_symlink_escapes_and_allows_safe_copies(tmp_pat
     good_src = root / "good_src"
     (good_src / "inner").mkdir(parents=True)
     (good_src / "inner" / "data.txt").write_text("data", encoding="utf-8")
-    (good_src / "link.txt").symlink_to("inner/data.txt")
+    (good_src / "link.txt").symlink_to(Path("inner") / "data.txt")
     good_dst = root / "good_dst"
     assert eng.execute(f"cp {good_src} {good_dst}", allow_t2=False, session_id="cp5").startswith("ok copied ")
     assert (good_dst / "inner" / "data.txt").read_text(encoding="utf-8") == "data"

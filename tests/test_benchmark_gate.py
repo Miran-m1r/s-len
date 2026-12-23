@@ -74,11 +74,9 @@ def test_benchmark_does_not_touch_real_user_home(tmp_path: Path, monkeypatch):
 def test_cli_bench_forwards_json_fixtures_and_mcp_prefix(tmp_path: Path):
     alt_fixtures = tmp_path / "alt_fixtures"
     shutil.copytree(Path("tests/fixtures"), alt_fixtures)
-    env = {
-        "PYTHONPATH": "src",
-        "PATH": os.environ.get("PATH", ""),
-        "HOME": os.environ.get("HOME", ""),
-    }
+    env = os.environ.copy()
+    env["PYTHONPATH"] = "src"
+    env["TOKDSL_NO_KEYCHAIN"] = "1"
     proc = subprocess.run(
         [
             sys.executable,

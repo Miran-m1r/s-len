@@ -1,6 +1,7 @@
 import concurrent.futures
 import os
 import stat
+import sys
 import time
 from pathlib import Path
 
@@ -14,7 +15,7 @@ def test_load_config_explicit_roots_only(tmp_path: Path):
     cfg_file = tmp_path / "config.toml"
     root = tmp_path / "repo"
     root.mkdir()
-    cfg_file.write_text(f'trusted_roots = ["{root}"]\nstrict_all_env_values = true\n')
+    cfg_file.write_text(f'trusted_roots = ["{root.as_posix()}"]\nstrict_all_env_values = true\n')
     cfg = load_config(config_path=cfg_file, state_dir=tmp_path / "state")
     assert cfg.trusted_roots == (root.resolve(),)
     assert cfg.strict_all_env_values is True
@@ -31,8 +32,9 @@ def test_session_defs_slices_and_permissions(tmp_path: Path):
     assert store.get_slice(sid, 2, 3) == "L2\nL3"
     store.reset_defs()
     assert store.get_def("p") is None
-    assert stat.S_IMODE(sdir.stat().st_mode) == 0o700
-    assert stat.S_IMODE((sdir / "sess_1.sqlite").stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(sdir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((sdir / "sess_1.sqlite").stat().st_mode) == 0o600
 
 
 def test_concurrent_session_access_and_ttl_prune(tmp_path: Path):
@@ -69,7 +71,7 @@ def test_load_config_cli_roots_and_symlink_rejection(tmp_path: Path):
     root_a.mkdir()
     root_b.mkdir()
     cfg_file = cfg_dir / "config.toml"
-    cfg_file.write_text(f'trusted_roots = ["{root_a}"]\n')
+    cfg_file.write_text(f'trusted_roots = ["{root_a.as_posix()}"]\n')
 
     cfg = load_config(
         config_path=cfg_file,
@@ -103,6 +105,7 @@ def test_load_config_defaults_without_implicit_cwd(tmp_path: Path, monkeypatch: 
     fake_home = tmp_path / "home"
     fake_home.mkdir()
     monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.chdir(tmp_path)
 
     cfg = load_config()
@@ -266,6 +269,7 @@ def test_prune_skips_symlink_lock_and_samefile_case_collision(tmp_path: Path):
     assert dangling_db.exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX fcntl/inode race test")
 def test_locked_retries_after_lock_unlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import fcntl
 

@@ -4,6 +4,7 @@ import base64
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import urllib.parse
@@ -30,16 +31,17 @@ def test_master_key_file_fallback_and_strict_mode(tmp_path: Path):
     k1 = load_or_create_master_key(kf, use_keychain=False)
     k2 = load_or_create_master_key(kf, use_keychain=False)
     assert len(k1) == 32 and k1 == k2
-    assert stat.S_IMODE(kf.stat().st_mode) == 0o600
-    os.chmod(kf, 0o644)
-    with pytest.raises(PermissionError):
-        load_or_create_master_key(kf, use_keychain=False)
-    os.chmod(kf, 0o640)
-    with pytest.raises(PermissionError):
-        load_or_create_master_key(kf, use_keychain=False)
-    os.chmod(kf, 0o700)
-    with pytest.raises(PermissionError):
-        load_or_create_master_key(kf, use_keychain=False)
+    if sys.platform != "win32":
+        assert stat.S_IMODE(kf.stat().st_mode) == 0o600
+        os.chmod(kf, 0o644)
+        with pytest.raises(PermissionError):
+            load_or_create_master_key(kf, use_keychain=False)
+        os.chmod(kf, 0o640)
+        with pytest.raises(PermissionError):
+            load_or_create_master_key(kf, use_keychain=False)
+        os.chmod(kf, 0o700)
+        with pytest.raises(PermissionError):
+            load_or_create_master_key(kf, use_keychain=False)
     sym = tmp_path / "link.key"
     sym.symlink_to(kf)
     with pytest.raises(PermissionError):
@@ -51,8 +53,9 @@ def test_master_key_creates_private_parent_dir_and_rejects_bad_length(tmp_path: 
     kf = nested_dir / "master.key"
     key = load_or_create_master_key(kf, use_keychain=False)
     assert len(key) == 32
-    assert stat.S_IMODE(nested_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(kf.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(nested_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(kf.stat().st_mode) == 0o600
 
     sym_dir = tmp_path / "cfg_link"
     sym_dir.symlink_to(nested_dir)
@@ -113,7 +116,8 @@ def test_master_key_keychain_and_fallback_on_keyring_error(
     monkeypatch.setattr(keyring, "set_password", fail_set)
     fb_key2 = load_or_create_master_key(kf2, use_keychain=True, service="tokdsl-test")
     assert len(fb_key2) == 32
-    assert stat.S_IMODE(kf2.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(kf2.stat().st_mode) == 0o600
 
     # KeyringError on get_password falls back cleanly to 0o600 key_file.
     def fail_get(service: str, account: str) -> str | None:
@@ -123,7 +127,8 @@ def test_master_key_keychain_and_fallback_on_keyring_error(
     fb_key = load_or_create_master_key(kf, use_keychain=True, service="tokdsl-test")
     assert len(fb_key) == 32
     assert kf.exists()
-    assert stat.S_IMODE(kf.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(kf.stat().st_mode) == 0o600
     assert load_or_create_master_key(kf, use_keychain=True, service="tokdsl-test") == fb_key
 
 
@@ -139,7 +144,8 @@ def test_vault_deterministic_aliasing_and_aead_at_rest(tmp_path: Path):
     assert a1.startswith("$")
     assert not any(ch.isdigit() for ch in a1)  # anti-split_digits
     assert secret.encode() not in vp.read_bytes()  # encrypted at rest
-    assert stat.S_IMODE(vp.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(vp.stat().st_mode) == 0o600
     assert v2.has_alias(a1) is True
     assert v2.has_alias("$zzzz") is False
     assert v2.all_secrets() == [(a1, secret)]
@@ -155,13 +161,14 @@ def test_vault_rejects_symlink_and_permissive_mode_and_bad_key(tmp_path: Path):
     a = v.mask_value("s-value", "secret", origin_path="/repo/.env")
     assert v.has_alias(a)
 
-    for bad_mode in (0o644, 0o640, 0o700):
-        os.chmod(vp, bad_mode)
-        with pytest.raises(PermissionError):
-            Vault(vp, key)
-        with pytest.raises(PermissionError):
-            v.has_alias(a)
-    os.chmod(vp, 0o600)
+    if sys.platform != "win32":
+        for bad_mode in (0o644, 0o640, 0o700):
+            os.chmod(vp, bad_mode)
+            with pytest.raises(PermissionError):
+                Vault(vp, key)
+            with pytest.raises(PermissionError):
+                v.has_alias(a)
+        os.chmod(vp, 0o600)
 
     sym = tmp_path / "vault_link.sqlite"
     sym.symlink_to(vp)
@@ -338,7 +345,8 @@ def test_concurrent_master_key_init_converges_single_key(
 
     assert len(set(file_keys)) == 1
     assert len(file_keys[0]) == 32
-    assert stat.S_IMODE(kf.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(kf.stat().st_mode) == 0o600
     assert list(tmp_path.glob(f".{kf.name}.*.tmp")) == []
 
     kc_kf = tmp_path / "kc_race.key"
@@ -465,7 +473,8 @@ def test_keyring_error_fallback_holds_lock_across_concurrent_caller(
     assert len(caller1_key) == 1 and len(caller2_key) == 1
     assert caller1_key[0] == caller2_key[0]
     assert kf.read_bytes() == caller1_key[0]
-    assert stat.S_IMODE(kf.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(kf.stat().st_mode) == 0o600
     assert base64.b64decode(store[("tokdsl-cross", "master_key")], validate=True) == caller1_key[0]
 
 

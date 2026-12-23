@@ -12,12 +12,16 @@ from tokdsl.tokenizer_bench import load_scorers
 
 
 def _subproc_env(home: Path) -> dict[str, str]:
-    return {
-        "PYTHONPATH": "src",
-        "HOME": str(home),
-        "TOKDSL_NO_KEYCHAIN": "1",
-        "PATH": os.environ.get("PATH", ""),
-    }
+    env = os.environ.copy()
+    env.update(
+        {
+            "PYTHONPATH": "src",
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "TOKDSL_NO_KEYCHAIN": "1",
+        }
+    )
+    return env
 
 
 def _make_engine(tmp_path: Path) -> tuple[Engine, Path]:

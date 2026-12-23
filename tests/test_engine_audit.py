@@ -210,9 +210,10 @@ def test_engine_audit_modes_symlink_guard_and_ttl_prune(tmp_path: Path):
     eng.execute("h", session_id="s8")
 
     assert not expired.db_path.exists()
-    assert stat.S_IMODE(missing_cfg_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(cfg2.state_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(cfg2.audit_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(missing_cfg_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(cfg2.state_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(cfg2.audit_path.stat().st_mode) == 0o600
 
     # Direct AuditLogger creates parent dir 0700 and file 0600, and rejects symlinks.
     nested_audit = tmp_path / "audit_dir" / "sub" / "audit.jsonl"
@@ -227,8 +228,9 @@ def test_engine_audit_modes_symlink_guard_and_ttl_prune(tmp_path: Path):
         raw_tokens=10,
         compressed_tokens=4,
     )
-    assert stat.S_IMODE(nested_audit.parent.stat().st_mode) == 0o700
-    assert stat.S_IMODE(nested_audit.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(nested_audit.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(nested_audit.stat().st_mode) == 0o600
 
     link_path = tmp_path / "audit_link.jsonl"
     link_path.symlink_to(nested_audit)
@@ -272,8 +274,9 @@ def test_engine_tightens_existing_config_dir_and_rejects_symlink(tmp_path: Path)
 
     cfg = load_config(config_path=cfg_file, state_dir=existing_state_dir, cli_roots=[root])
     Engine(cfg, use_keychain=False, master_key=b"\x12" * 32)
-    assert stat.S_IMODE(existing_cfg_dir.stat().st_mode) == 0o700
-    assert stat.S_IMODE(existing_state_dir.stat().st_mode) == 0o700
+    if sys.platform != "win32":
+        assert stat.S_IMODE(existing_cfg_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(existing_state_dir.stat().st_mode) == 0o700
 
     # Shared parent directory passed via --config <shared>/tokdsl.toml must stay 0o755.
     shared_dir = tmp_path / "shared"
@@ -376,7 +379,8 @@ def test_audit_logger_tightens_mode_and_blocks_swapped_symlink(tmp_path: Path):
         raw_tokens=1,
         compressed_tokens=1,
     )
-    assert stat.S_IMODE(audit_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        assert stat.S_IMODE(audit_path.stat().st_mode) == 0o600
 
     target = tmp_path / "elsewhere.jsonl"
     target.write_text("", encoding="utf-8")

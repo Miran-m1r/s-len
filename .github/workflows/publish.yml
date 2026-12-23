@@ -1,0 +1,91 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Publish target"
+        required: true
+        default: "testpypi"
+        type: choice
+        options:
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & verify sdist/wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build & check tools
+        run: python -m pip install --upgrade pip build twine pytest
+      - name: Verify tag matches pyproject.toml version (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import os, tomllib
+          tag_ver = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          pkg_ver = tomllib.loads(open("pyproject.toml", encoding="utf-8").read())["project"]["version"]
+          assert tag_ver == pkg_ver, f"Tag {tag_ver!r} != pyproject.toml {pkg_ver!r}"
+          print(f"version check ok: {pkg_ver}")
+          PY
+      - name: Build sdist and wheel
+        run: python -m build
+      - name: Validate distributions with twine
+        run: python -m twine check --strict dist/*
+      - name: Smoke-test non-editable wheel outside repo root
+        run: |
+          python -m venv /tmp/slen-smoke
+          /tmp/slen-smoke/bin/pip install --no-cache-dir dist/s_len-*.whl
+          (cd /tmp && /tmp/slen-smoke/bin/s-len --version && /tmp/slen-smoke/bin/python -c "from tokdsl.resources import read_resource_text; assert 'S-len' in read_resource_text('SKILL.md'); print('WHEEL_SMOKE_OK=1')")
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+
+  publish-testpypi:
+    name: Publish to TestPyPI (OIDC)
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/s-len
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC)
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/s-len/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

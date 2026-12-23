@@ -121,6 +121,9 @@ def prune_expired_sessions(
 
         stem = entry.name.removesuffix(".sqlite")
         lock_path = resolved_dir / f"{stem}.lock"
+        # Explicit pre-open check covers Windows where O_NOFOLLOW is 0.
+        if lock_path.is_symlink():
+            continue
         try:
             fd = os.open(lock_path, os.O_RDWR | O_NOFOLLOW | O_BINARY)
         except FileNotFoundError:

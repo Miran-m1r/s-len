@@ -391,7 +391,13 @@ def test_stats_and_xss_safe_dashboard_and_cli(tmp_path: Path, capsys: pytest.Cap
     real_state.mkdir(parents=True)
     (real_state / "audit.jsonl").write_text(audit_path.read_text(encoding="utf-8"), encoding="utf-8")
     src_dir = str(Path(__file__).resolve().parents[1] / "src")
-    env = dict(os.environ, HOME=str(home), TOKDSL_NO_KEYCHAIN="1", PYTHONPATH=src_dir)
+    env = dict(
+        os.environ,
+        HOME=str(home),
+        USERPROFILE=str(home),
+        TOKDSL_NO_KEYCHAIN="1",
+        PYTHONPATH=src_dir,
+    )
     r_stats = subprocess.run(
         [sys.executable, "-m", "tokdsl.cli", "stats", "--since", "7", "--json"],
         capture_output=True,

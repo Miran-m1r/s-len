@@ -182,15 +182,31 @@ def _split_lines(text: str) -> list[str]:
 def _normalize_roots(trusted_roots: tuple[Path, ...]) -> tuple[str, ...]:
     candidates: set[str] = set()
     for root in trusted_roots:
-        raw_root = str(root).rstrip("/")
-        if raw_root.startswith("/") and len(raw_root) > 1:
-            candidates.add(raw_root)
+        for variant in (root,):
+            raw_posix = variant.as_posix().rstrip("/")
+            if raw_posix and len(raw_posix) > 1 and (
+                raw_posix.startswith("/") or (len(raw_posix) > 2 and raw_posix[1] == ":")
+            ):
+                candidates.add(raw_posix)
+            raw_native = str(variant).rstrip("/\\")
+            if raw_native and len(raw_native) > 1 and (
+                raw_native.startswith(("/", "\\")) or (len(raw_native) > 2 and raw_native[1] == ":")
+            ):
+                candidates.add(raw_native)
         try:
-            resolved_root = str(root.resolve()).rstrip("/")
+            resolved = root.resolve()
         except OSError:
-            resolved_root = ""
-        if resolved_root.startswith("/") and len(resolved_root) > 1:
-            candidates.add(resolved_root)
+            continue
+        res_posix = resolved.as_posix().rstrip("/")
+        if res_posix and len(res_posix) > 1 and (
+            res_posix.startswith("/") or (len(res_posix) > 2 and res_posix[1] == ":")
+        ):
+            candidates.add(res_posix)
+        res_native = str(resolved).rstrip("/\\")
+        if res_native and len(res_native) > 1 and (
+            res_native.startswith(("/", "\\")) or (len(res_native) > 2 and res_native[1] == ":")
+        ):
+            candidates.add(res_native)
     return tuple(sorted(candidates, key=len, reverse=True))
 
 
@@ -200,7 +216,7 @@ def _fold_roots(text: str, roots: tuple[str, ...]) -> str:
     pattern = re.compile(
         r"(?<![A-Za-z0-9_./\\-])(?:"
         + "|".join(re.escape(root) for root in roots)
-        + r")/(?=[^\s\"'()\[\]{}<>,;:])"
+        + r")[/\\](?=[^\s\"'()\[\]{}<>,;:])"
     )
     return pattern.sub("", text)
 
