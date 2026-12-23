@@ -9,7 +9,7 @@ import os
 import stat
 import sys
 import webbrowser
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,12 +43,12 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def load_audit_records(
+def _iter_audit_records(
     audit_path: Path,
     *,
     since_days: int | None = None,
-) -> list[dict[str, Any]]:
-    """Read redacted JSONL audit entries safely, refusing symlinks and non-regular files."""
+):
+    """Stream redacted JSONL audit entries safely without buffering the entire file."""
     if since_days is not None and since_days <= 0:
         raise ValueError("--since must be a positive integer")
     if audit_path.parent.is_symlink():
@@ -56,7 +56,7 @@ def load_audit_records(
     if audit_path.is_symlink():
         raise PermissionError(f"Audit log must not be a symlink: {audit_path}")
     if not audit_path.exists():
-        return []
+        return
     try:
         fd = os.open(audit_path, os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
     except OSError as exc:
@@ -68,7 +68,6 @@ def load_audit_records(
         if since_days is not None
         else None
     )
-    records: list[dict[str, Any]] = []
     with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
         if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
             raise PermissionError(f"Audit log must be a regular file: {audit_path}")
@@ -86,8 +85,29 @@ def load_audit_records(
                 dt = _parse_iso_utc(obj.get("ts"))
                 if dt is None or dt < cutoff:
                     continue
-            records.append(obj)
-    return records
+            yield obj
+
+
+def load_audit_records(
+    audit_path: Path,
+    *,
+    since_days: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read redacted JSONL audit entries safely, refusing symlinks and non-regular files."""
+    return list(_iter_audit_records(audit_path, since_days=since_days))
+
+
+def compute_stats_from_audit(
+    audit_path: Path,
+    *,
+    since_days: int | None = None,
+    rate_per_million: float = _DEFAULT_RATE_PER_MILLION,
+) -> dict[str, Any]:
+    """Stream-aggregate audit.jsonl in bounded memory (keeps only the last 25 calls)."""
+    return _aggregate_stats(
+        _iter_audit_records(audit_path, since_days=since_days),
+        rate_per_million=rate_per_million,
+    )
 
 
 def compute_stats(
@@ -96,6 +116,14 @@ def compute_stats(
     rate_per_million: float = _DEFAULT_RATE_PER_MILLION,
 ) -> dict[str, Any]:
     """Aggregate token savings, tier counts, top ops, daily buckets, and recent calls."""
+    return _aggregate_stats(records, rate_per_million=rate_per_million)
+
+
+def _aggregate_stats(
+    records: Any,
+    *,
+    rate_per_million: float = _DEFAULT_RATE_PER_MILLION,
+) -> dict[str, Any]:
     if not math.isfinite(rate_per_million) or rate_per_million < 0:
         raise ValueError("--rate must be a finite non-negative number")
     total_calls = 0
@@ -111,6 +139,7 @@ def compute_stats(
         lambda: {"calls": 0, "raw_tokens": 0, "compressed_tokens": 0}
     )
     sessions: set[str] = set()
+    recent_buf: deque[dict[str, Any]] = deque(maxlen=25)
 
     for rec in records:
         total_calls += 1
@@ -143,6 +172,18 @@ def compute_stats(
         d_row["calls"] += 1
         d_row["raw_tokens"] += raw_tok
         d_row["compressed_tokens"] += cmp_tok
+
+        recent_buf.append(
+            {
+                "ts": str(rec.get("ts") or ""),
+                "op": str(rec.get("op") or ""),
+                "tier": str(rec.get("tier") or ""),
+                "exit_code": exit_code,
+                "raw_tokens": raw_tok,
+                "compressed_tokens": cmp_tok,
+                "saved_tokens": raw_tok - cmp_tok,
+            }
+        )
 
     saved_total = raw_total - cmp_total
     savings_pct = (saved_total / raw_total * 100.0) if raw_total > 0 else 0.0
@@ -177,21 +218,7 @@ def compute_stats(
             }
         )
 
-    recent = []
-    for rec in reversed(records[-25:]):
-        r_tok = max(0, _safe_int(rec.get("raw_tokens"), 0))
-        c_tok = max(0, _safe_int(rec.get("compressed_tokens"), 0))
-        recent.append(
-            {
-                "ts": str(rec.get("ts") or ""),
-                "op": str(rec.get("op") or ""),
-                "tier": str(rec.get("tier") or ""),
-                "exit_code": _safe_int(rec.get("exit_code"), 0),
-                "raw_tokens": r_tok,
-                "compressed_tokens": c_tok,
-                "saved_tokens": r_tok - c_tok,
-            }
-        )
+    recent = list(reversed(recent_buf))
 
     return {
         "total_calls": total_calls,

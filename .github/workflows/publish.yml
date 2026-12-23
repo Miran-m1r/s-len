@@ -23,8 +23,8 @@ jobs:
     name: Build & verify sdist/wheel
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install build & check tools
@@ -49,7 +49,7 @@ jobs:
           /tmp/slen-smoke/bin/pip install --no-cache-dir dist/s_len-*.whl
           (cd /tmp && /tmp/slen-smoke/bin/s-len --version && /tmp/slen-smoke/bin/python -c "from tokdsl.resources import read_resource_text; assert 'S-len' in read_resource_text('SKILL.md'); print('WHEEL_SMOKE_OK=1')")
       - name: Upload dist artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/*
@@ -65,7 +65,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
@@ -84,7 +84,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist

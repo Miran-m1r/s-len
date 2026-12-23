@@ -2,6 +2,22 @@
 
 All notable changes to **S-len** (`s-len` / `tokdsl`) are documented here.
 
+## [0.6.0] - 2026-12-23
+### Added
+- Extracted cross-platform OS command builders into `src/tokdsl/os_adapters.py` (re-exported from `macros.py` for compatibility).
+- Linux `.desktop` file resolution in `os.app_open` (`shlex.split`, field-code stripping, `shell=False`).
+- Windows `os.app_open` hardening: blocks script/installer extensions (`.bat`, `.cmd`, `.ps1`, `.vbs`, `.js`, `.hta`, `.msi`, etc.) when not explicitly allowlisted, and maps common display names (`"Visual Studio Code"` → `code`).
+- `scrub_output` upgrades: case-insensitive mixed-case hex scrubbing, double-encoding variants (`base64(url_encode)`, `url_encode(base64)`, `base64(hex)`), and bounded Base64-zlib (`eJx`/`eJz`/`eJw`, 64 KB cap) scanning alongside gzip.
+- Expanded opt-in `mask_pii`: global IPv6, MOD-97 validated IBAN, Luhn validated credit card numbers, and conservative international phone numbers.
+- `PreToolUse`/`cursor-pre` heuristic coverage for quote-concatenation obfuscation, `python -c`/`node -e` secret reads, and PowerShell `-EncodedCommand`/`FromBase64String`, plus optional `--fail-closed` flag on `s-len hook`.
+- `s-len init antigravity --print-rule` snippet output (`SKILL.md` + `TERSE.md`).
+- Streaming `compute_stats_from_audit` in `stats.py` (bounded memory, keeps last 25 calls) and size-based log rotation in `AuditLogger` (`10 MB × 3` backups under `audit.jsonl.lock`).
+- Preferred `~/.config/s-len/config.toml` lookup with seamless fallback to `~/.config/tokdsl/config.toml`.
+- Updated `docs/ARCHITECTURE.md` to v0.6.0, updated `benchmark.py` banner to `S-len v0.6.0 Offline Benchmark`, and upgraded GitHub Actions to `checkout@v7`, `setup-python@v7`, `upload-artifact@v7`, and `download-artifact@v8`.
+
+### Fixed
+- Windows `os.kill` now rejects unsupported `INT`/`HUP` cleanly instead of silently aliasing them to `taskkill /PID`.
+
 ## [0.5.0] - 2026-12-23
 ### Added
 - Cross-platform `_compat.py` shim (`fcntl`/`msvcrt`, `O_BINARY`, `O_NOFOLLOW`, `O_DIRECTORY`, `O_NONBLOCK`, NTFS ACL handling).

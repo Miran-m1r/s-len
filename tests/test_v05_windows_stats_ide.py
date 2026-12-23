@@ -236,7 +236,7 @@ def test_cli_init_cursor_antigravity_and_version(tmp_path: Path, capsys: pytest.
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert "0.5.0" in capsys.readouterr().out
+    assert "0.6.0" in capsys.readouterr().out
 
 
 def test_v05_binary_key_roundtrip_and_sibling_audit_lock(tmp_path: Path) -> None:

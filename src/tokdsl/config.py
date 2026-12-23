@@ -118,7 +118,13 @@ def load_config(
     data: dict[str, Any] = {}
 
     if config_path is None:
-        raw_cfg_dir = home / ".config" / "tokdsl"
+        # Prefer ~/.config/s-len/config.toml when present, else keep legacy ~/.config/tokdsl.
+        slen_cfg_dir = home / ".config" / "s-len"
+        legacy_cfg_dir = home / ".config" / "tokdsl"
+        if slen_cfg_dir.exists() or slen_cfg_dir.is_symlink():
+            raw_cfg_dir = slen_cfg_dir
+        else:
+            raw_cfg_dir = legacy_cfg_dir
         _check_not_symlink(raw_cfg_dir, "config_dir")
         raw_cfg_path = raw_cfg_dir / "config.toml"
         _check_not_symlink(raw_cfg_path, "config_path")

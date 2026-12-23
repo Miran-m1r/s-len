@@ -30,6 +30,20 @@ from tokdsl._compat import (
 )
 from tokdsl.config import Config
 from tokdsl.masker import Masker, is_env_file
+from tokdsl.os_adapters import (
+    build_os_app_open_argv as _build_os_app_open_argv,
+    build_os_clip_get_argv as _build_os_clip_get_argv,
+    build_os_clip_set_argv as _build_os_clip_set_argv,
+    build_os_kill_argv as _build_os_kill_argv,
+    build_os_port_argv as _build_os_port_argv,
+    build_os_ps_argv as _build_os_ps_argv,
+    build_os_reveal_argv as _build_os_reveal_argv,
+    build_os_url_open_argv as _build_os_url_open_argv,
+    filter_netstat_port as _filter_netstat_port,
+    linux_clip_get_argv as _linux_clip_get_argv,
+    linux_clip_set_argv as _linux_clip_set_argv,
+    win32_powershell_exe as _win32_powershell_exe,
+)
 from tokdsl.vault import UnknownAliasError, UnmaskDeniedError, Vault
 
 PATCH_FIND_MARKER = "<<<FIND"
@@ -677,26 +691,6 @@ def _check_os_adapter(spec: MacroSpec) -> None:
         preview=spec.op,
         reason=f"unsupported os_adapter: {spec.os_adapter!r}",
     )
-
-
-def _linux_clip_get_argv() -> list[str]:
-    if shutil.which("wl-paste"):
-        return ["wl-paste", "--no-newline"]
-    if shutil.which("xclip"):
-        return ["xclip", "-selection", "clipboard", "-o"]
-    if shutil.which("xsel"):
-        return ["xsel", "--clipboard", "--output"]
-    return ["xclip", "-selection", "clipboard", "-o"]
-
-
-def _linux_clip_set_argv() -> list[str]:
-    if shutil.which("wl-copy"):
-        return ["wl-copy"]
-    if shutil.which("xclip"):
-        return ["xclip", "-selection", "clipboard", "-i"]
-    if shutil.which("xsel"):
-        return ["xsel", "--clipboard", "--input"]
-    return ["xclip", "-selection", "clipboard", "-i"]
 
 
 def _check_fs_path(ctx: _ExecCtx, raw_path: str) -> tuple[Path, Path, RiskTier]:
@@ -1737,143 +1731,8 @@ def _handle_dev_pkg_add(ctx: _ExecCtx) -> MacroResult:
 
 
 # ---------------------------------------------------------------------------
-# os handlers (macOS / Linux / Windows adapters)
+# os handlers (delegated to tokdsl.os_adapters)
 # ---------------------------------------------------------------------------
-
-
-def _win32_powershell_exe() -> str:
-    return shutil.which("pwsh") or shutil.which("powershell") or "powershell"
-
-
-def _build_os_app_open_argv(safe_name: str, *, platform: str = sys.platform) -> tuple[list[str], dict[str, str] | None]:
-    if platform == "darwin":
-        return ["open", "-a", safe_name], None
-    if platform == "win32":
-        return (
-            [
-                _win32_powershell_exe(),
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Process -FilePath $env:SLEN_TARGET",
-            ],
-            {"SLEN_TARGET": safe_name},
-        )
-    if "/" not in safe_name and ":" not in safe_name:
-        resolved_bin = shutil.which(safe_name)
-        if resolved_bin:
-            return [resolved_bin], None
-    return ["xdg-open", safe_name], None
-
-
-def _build_os_url_open_argv(target_url: str, *, platform: str = sys.platform) -> tuple[list[str], dict[str, str] | None]:
-    if platform == "darwin":
-        return ["open", "--", target_url], None
-    if platform == "win32":
-        return (
-            [
-                _win32_powershell_exe(),
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Process -FilePath $env:SLEN_TARGET",
-            ],
-            {"SLEN_TARGET": target_url},
-        )
-    return ["xdg-open", target_url], None
-
-
-def _filter_netstat_port(output: str, port_num: int) -> str:
-    """Filter ``netstat -ano -p TCP`` rows to LISTENING sockets matching ``port_num``."""
-    target_suffix = f":{port_num}"
-    matched: list[str] = []
-    for line in output.splitlines():
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        if parts[0].upper() != "TCP":
-            continue
-        if parts[3].upper() != "LISTENING":
-            continue
-        if parts[1].endswith(target_suffix):
-            matched.append(line)
-    return "\n".join(matched)
-
-
-def _build_os_reveal_argv(resolved: Path, *, platform: str = sys.platform) -> list[str]:
-    if platform == "darwin":
-        return ["open", "-R", "--", str(resolved)]
-    if platform == "win32":
-        return ["explorer.exe", f'/select,"{resolved}"']
-    return ["xdg-open", str(resolved.parent)]
-
-
-def _build_os_ps_argv(*, platform: str = sys.platform) -> list[str]:
-    if platform == "win32":
-        return ["tasklist", "/FO", "TABLE", "/NH"]
-    return ["ps", "-eo", "pid,ppid,pcpu,pmem,comm"]
-
-
-def _build_os_port_argv(port_num: int, *, platform: str = sys.platform) -> list[str]:
-    if platform == "win32":
-        ps_bin = shutil.which("pwsh") or shutil.which("powershell")
-        if ps_bin or shutil.which("netstat") is None:
-            return [
-                ps_bin or "powershell",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                (
-                    f"Get-NetTCPConnection -LocalPort {port_num} -State Listen "
-                    "-ErrorAction SilentlyContinue | "
-                    "Select-Object LocalAddress,LocalPort,OwningProcess"
-                ),
-            ]
-        return ["netstat", "-ano", "-p", "TCP"]
-    if platform.startswith("linux") and not shutil.which("lsof") and shutil.which("ss"):
-        return ["ss", "-ltnp", f"sport = :{port_num}"]
-    return ["lsof", f"-iTCP:{port_num}", "-sTCP:LISTEN", "-n", "-P"]
-
-
-def _build_os_kill_argv(pid: int, signal_name: str, *, platform: str = sys.platform) -> list[str]:
-    if platform == "win32":
-        argv = ["taskkill", "/PID", str(pid)]
-        if signal_name == "KILL":
-            argv.insert(1, "/F")
-        return argv
-    return ["kill", f"-{signal_name}", str(pid)]
-
-
-def _build_os_clip_get_argv(*, platform: str = sys.platform) -> list[str]:
-    if platform == "darwin":
-        return ["pbpaste"]
-    if platform == "win32":
-        return [
-            _win32_powershell_exe(),
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw",
-        ]
-    return _linux_clip_get_argv()
-
-
-def _build_os_clip_set_argv(*, platform: str = sys.platform) -> list[str]:
-    if platform == "darwin":
-        return ["pbcopy"]
-    if platform == "win32":
-        return [
-            _win32_powershell_exe(),
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            (
-                "[Console]::InputEncoding=[Text.Encoding]::UTF8; "
-                "$v=[Console]::In.ReadToEnd(); "
-                "if ($v.Length -eq 0) { Set-Clipboard -Value $null } else { Set-Clipboard -Value $v }"
-            ),
-        ]
-    return _linux_clip_set_argv()
 
 
 def _handle_os_app_open(ctx: _ExecCtx) -> MacroResult:
@@ -1881,7 +1740,8 @@ def _handle_os_app_open(ctx: _ExecCtx) -> MacroResult:
     safe_name = _reject_leading_dash(name, "app")
     _refuse_secret_aliases((safe_name,), ctx.vault, sink="os:app_open", preview=f"{ctx.spec.op} {safe_name}")
     tier = ctx.spec.risk_tier
-    if ctx.config.allowed_apps and safe_name not in ctx.config.allowed_apps:
+    allowlisted = bool(ctx.config.allowed_apps and safe_name in ctx.config.allowed_apps)
+    if ctx.config.allowed_apps and not allowlisted:
         tier = _require_t2(
             ctx.spec,
             ctx.raw_args,
@@ -1890,9 +1750,7 @@ def _handle_os_app_open(ctx: _ExecCtx) -> MacroResult:
             preview=f"{ctx.spec.op} {safe_name}",
             reason=f"app {safe_name!r} not in allowed_apps",
         )
-    if sys.platform == "win32" and "://" in safe_name:
-        raise ValueError("use 'url' op for URLs instead of 'app'")
-    argv, extra_env = _build_os_app_open_argv(safe_name)
+    argv, extra_env = _build_os_app_open_argv(safe_name, allow_script=allowlisted)
     return _run_argv(
         argv,
         cwd=None,

@@ -25,7 +25,7 @@ from tokdsl.mcp_server import serve_stdio
 from tokdsl.session import SessionStore
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_CLI_VERSION = "0.5.0"
+_CLI_VERSION = "0.6.0"
 
 
 def _use_keychain() -> bool:
@@ -172,6 +172,7 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     import json
 
     from tokdsl.hooks import (
+        deny_malformed_hook,
         evaluate_cursor_hook,
         evaluate_pre_tool_use,
         process_post_tool_use,
@@ -182,6 +183,10 @@ def _cmd_hook(args: argparse.Namespace) -> int:
         payload = json.loads(raw) if raw.strip() else {}
     except json.JSONDecodeError as exc:
         print(f"s-len hook: invalid JSON payload ignored ({exc})", file=sys.stderr)
+        if args.fail_closed and args.phase in ("pre", "cursor-pre"):
+            sys.stdout.write(json.dumps(deny_malformed_hook(args.phase)) + "\n")
+            sys.stdout.flush()
+            return 0
         return 0
     if args.phase == "pre":
         reply = evaluate_pre_tool_use(payload)
@@ -324,6 +329,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
         sys.stdout.flush()
         return 0
 
+    if args.target == "antigravity" and args.print_rule:
+        from tokdsl.resources import read_resource_text
+
+        sys.stdout.write(
+            "# S-len Antigravity Rule (paste into your agent rules)\n"
+            "Route repo reads, edits, tests, git, and shell commands through `mcp__s-len__x` "
+            "(ask user before `mcp__s-len__x2`). Never read `.env`/keys directly.\n\n"
+            + read_resource_text("SKILL.md")
+            + "\n"
+            + read_resource_text("TERSE.md")
+        )
+        sys.stdout.flush()
+        return 0
+
     for path, content, label in targets:
         _write_text_atomic_private(path, content)
         print(f"ok init {label} -> {path}")
@@ -333,11 +352,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
 def _cmd_stats(args: argparse.Namespace) -> int:
     import json
 
-    from tokdsl.stats import compute_stats, format_stats_text, load_audit_records
+    from tokdsl.stats import compute_stats_from_audit, format_stats_text
 
     cfg = _load_cfg(args)
-    records = load_audit_records(cfg.audit_path, since_days=args.since)
-    summary = compute_stats(records, rate_per_million=args.rate)
+    summary = compute_stats_from_audit(
+        cfg.audit_path, since_days=args.since, rate_per_million=args.rate
+    )
     if args.json:
         sys.stdout.write(json.dumps(summary, indent=2) + "\n")
     else:
@@ -348,15 +368,15 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
 def _cmd_ui(args: argparse.Namespace) -> int:
     from tokdsl.stats import (
-        compute_stats,
-        load_audit_records,
+        compute_stats_from_audit,
         render_dashboard_html,
         serve_dashboard,
     )
 
     cfg = _load_cfg(args)
-    records = load_audit_records(cfg.audit_path, since_days=args.since)
-    summary = compute_stats(records, rate_per_million=args.rate)
+    summary = compute_stats_from_audit(
+        cfg.audit_path, since_days=args.since, rate_per_million=args.rate
+    )
     html_body = render_dashboard_html(summary)
     if args.output:
         out_path = Path(args.output).expanduser()
@@ -476,6 +496,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_hook = sub.add_parser("hook", help="Claude Code / Cursor hook handler")
     p_hook.add_argument("phase", choices=("pre", "post", "cursor-pre"))
+    p_hook.add_argument(
+        "--fail-closed",
+        action="store_true",
+        help="Deny pre/cursor-pre hook calls on malformed JSON stdin",
+    )
     _add_config_args(p_hook, with_roots=True)
     p_hook.set_defaults(func=_cmd_hook)
 
@@ -485,6 +510,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--global", dest="global_scope", action="store_true")
     p_init.add_argument("--command", default="s-len", metavar="CMD")
     p_init.add_argument("--dry-run", action="store_true")
+    p_init.add_argument(
+        "--print-rule",
+        action="store_true",
+        help="Print ready-to-paste Antigravity agent rule snippet (SKILL.md + TERSE.md)",
+    )
     p_init.set_defaults(func=_cmd_init)
 
     p_stats = sub.add_parser("stats", help="Summarize token savings from audit.jsonl")

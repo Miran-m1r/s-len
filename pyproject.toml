@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "s-len"
-version = "0.5.0"
+version = "0.6.0"
 description = "S-len (Small Language): cross-tokenizer-optimized AI DSL with safety-gated macros and deterministic privacy masking"
 readme = "README.md"
 license = "MIT"

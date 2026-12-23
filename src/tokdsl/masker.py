@@ -10,6 +10,7 @@ import math
 import re
 import string
 import urllib.parse
+import zlib
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -248,65 +249,174 @@ def _encoded_variants(value: str) -> tuple[str, ...]:
     if len(value) < _MIN_ENCODED_SCRUB_LEN:
         return (value,)
     raw = value.encode("utf-8")
+    url_enc = urllib.parse.quote(value, safe="")
     b64_std = base64.b64encode(raw).decode("ascii")
     b64_url = base64.urlsafe_b64encode(raw).decode("ascii")
+    b64_of_url = base64.b64encode(url_enc.encode("utf-8")).decode("ascii")
+    url_of_b64 = urllib.parse.quote(b64_std, safe="")
     variants = [
         value,
-        urllib.parse.quote(value, safe=""),
+        url_enc,
         b64_std,
         b64_std.rstrip("="),
         b64_url,
         b64_url.rstrip("="),
+        b64_of_url,
+        b64_of_url.rstrip("="),
+        url_of_b64,
     ]
     if len(raw) >= 6:
         hex_low = raw.hex()
         variants.append(hex_low)
         if hex_low != hex_low.upper():
             variants.append(hex_low.upper())
-    return tuple(variants)
+        b64_hex = base64.b64encode(hex_low.encode("ascii")).decode("ascii")
+        variants.append(b64_hex)
+        variants.append(b64_hex.rstrip("="))
+    return tuple(dict.fromkeys(variants))
 
 
 _MAX_GZIP_DECOMPRESS_BYTES = 65536
 _B64_GZIP_RE = re.compile(r"(?<![A-Za-z0-9+/])H4sI[A-Za-z0-9+/=_-]{16,}")
+_B64_ZLIB_RE = re.compile(r"(?<![A-Za-z0-9+/])eJ[xzw][A-Za-z0-9+/=_-]{16,}")
 _HOME_DIR_RE = re.compile(
     r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:[\\/]Users[\\/][A-Za-z0-9._-]+([\\/]))",
     re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+$:-])[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b(?!:)")
 _IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+_IPV6_RE = re.compile(r"(?<![A-Za-z0-9:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![A-Za-z0-9:])")
+_IBAN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?(?![A-Za-z0-9])")
+_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,18}\d(?!\d)")
+_PHONE_RE = re.compile(r"(?<![A-Za-z0-9+$])(?:\+[1-9]\d{0,2}[ .-]?)(?:\(?\d{2,4}\)?[ .-]?)\d{3,4}[ .-]?\d{2,4}(?:[ .-]?\d{2,4})?(?![\d])")
 _SAFE_EMAIL_DOMAINS = frozenset({"example.com", "example.org", "example.net", "test.local", "localhost"})
 
 
-def _scrub_b64_gzip_blobs(text: str, secrets: list[tuple[str, str]]) -> str:
-    """Safely inspect H4sI... Base64-gzip blobs (bounded decompression) for vaulted secrets."""
-    if not secrets or "H4sI" not in text:
+def _text_contains_secret_variant(decoded: str, secrets: list[tuple[str, str]]) -> str | None:
+    decoded_lower = decoded.lower()
+    for alias, value in secrets:
+        if len(value) < _MIN_ENCODED_SCRUB_LEN:
+            continue
+        for variant in _encoded_variants(value):
+            if variant in decoded:
+                return alias
+        raw = value.encode("utf-8")
+        if len(raw) >= 6 and raw.hex() in decoded_lower:
+            return alias
+    return None
+
+
+def _decompress_zlib_bounded(compressed: bytes) -> tuple[bytes, bool]:
+    decompressor = zlib.decompressobj()
+    data = decompressor.decompress(compressed, _MAX_GZIP_DECOMPRESS_BYTES + 1)
+    if len(data) > _MAX_GZIP_DECOMPRESS_BYTES:
+        return data[:_MAX_GZIP_DECOMPRESS_BYTES], True
+    if not decompressor.eof and decompressor.unconsumed_tail:
+        return data, True
+    return data, False
+
+
+def _scrub_b64_compressed_blobs(text: str, secrets: list[tuple[str, str]]) -> str:
+    """Safely inspect Base64-gzip (H4sI) and Base64-zlib (eJx/eJz/eJw) blobs (64 KB cap)."""
+    if not secrets:
         return text
 
-    def _check_blob(match: re.Match[str]) -> str:
-        blob = match.group(0)
-        padded = blob + ("=" * ((4 - len(blob) % 4) % 4))
-        oversized = False
-        try:
-            compressed = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=False)
-            with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as gz:
-                data = gz.read(_MAX_GZIP_DECOMPRESS_BYTES + 1)
-            if len(data) > _MAX_GZIP_DECOMPRESS_BYTES:
-                oversized = True
-                data = data[:_MAX_GZIP_DECOMPRESS_BYTES]
-            decoded = data.decode("utf-8", errors="ignore")
-        except Exception:
+    def _make_replacer(kind: str):
+        def _check_blob(match: re.Match[str]) -> str:
+            blob = match.group(0)
+            padded = blob + ("=" * ((4 - len(blob) % 4) % 4))
+            oversized = False
+            try:
+                compressed = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=False)
+                if kind == "gzip":
+                    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as gz:
+                        data = gz.read(_MAX_GZIP_DECOMPRESS_BYTES + 1)
+                    if len(data) > _MAX_GZIP_DECOMPRESS_BYTES:
+                        oversized = True
+                        data = data[:_MAX_GZIP_DECOMPRESS_BYTES]
+                else:
+                    data, oversized = _decompress_zlib_bounded(compressed)
+                decoded = data.decode("utf-8", errors="ignore")
+            except Exception:
+                return blob
+            hit_alias = _text_contains_secret_variant(decoded, secrets)
+            if hit_alias is not None:
+                return f"[REDACTED:{hit_alias}]"
+            if oversized:
+                return f"[REDACTED:oversized_{kind}]"
             return blob
-        for alias, value in secrets:
-            if len(value) < _MIN_ENCODED_SCRUB_LEN:
-                continue
-            for variant in _encoded_variants(value):
-                if variant in decoded:
-                    return f"[REDACTED:{alias}]"
-        if oversized:
-            return "[REDACTED:oversized_gzip]"
-        return blob
 
-    return _B64_GZIP_RE.sub(_check_blob, text)
+        return _check_blob
+
+    out = text
+    if "H4sI" in out:
+        out = _B64_GZIP_RE.sub(_make_replacer("gzip"), out)
+    if "eJx" in out or "eJz" in out or "eJw" in out:
+        out = _B64_ZLIB_RE.sub(_make_replacer("zlib"), out)
+    return out
+
+
+def _scrub_mixed_case_hex(text: str, secrets: list[tuple[str, str]]) -> str:
+    """Catch mixed-case hex encodings for vaulted secrets >= 6 bytes."""
+    hex_secrets = [
+        (alias, re.compile(re.escape(val.encode("utf-8").hex()), re.IGNORECASE))
+        for alias, val in secrets
+        if len(val.encode("utf-8")) >= 6
+    ]
+    if not hex_secrets:
+        return text
+    out = text
+    for alias, pat in hex_secrets:
+        out = pat.sub(alias, out)
+    return out
+
+
+def _is_valid_iban(raw: str) -> bool:
+    compact = raw.replace(" ", "").upper()
+    if not (15 <= len(compact) <= 34):
+        return False
+    rearranged = compact[4:] + compact[:4]
+    acc = 0
+    for ch in rearranged:
+        if ch.isdigit():
+            acc = (acc * 10 + int(ch)) % 97
+        elif "A" <= ch <= "Z":
+            num = ord(ch) - 55
+            acc = (acc * 100 + num) % 97
+        else:
+            return False
+    return acc == 1
+
+
+def _is_valid_luhn(raw: str) -> bool:
+    digits = [int(ch) for ch in raw if ch.isdigit()]
+    if not (13 <= len(digits) <= 19):
+        return False
+    # Reject trivial repeated strings like 0000000000000.
+    if len(set(digits)) == 1:
+        return False
+    total = 0
+    for idx, d in enumerate(reversed(digits)):
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def _is_public_ipv6(raw_ip: str) -> bool:
+    if "::" not in raw_ip and raw_ip.count(":") < 7:
+        return False
+    try:
+        ip = ipaddress.IPv6Address(raw_ip)
+    except ValueError:
+        return False
+    if not ip.is_global:
+        return False
+    if ip in ipaddress.IPv6Network("2001:db8::/32"):
+        return False
+    return True
 
 
 def _is_public_ipv4(raw_ip: str) -> bool:
@@ -596,8 +706,37 @@ class Masker:
                 return raw_ip
             return self._vault.mask_value(raw_ip, "ip", origin_path=origin_path)
 
+        def _mask_ipv6(match: re.Match[str]) -> str:
+            raw_ip = match.group(0)
+            if not _is_public_ipv6(raw_ip):
+                return raw_ip
+            return self._vault.mask_value(raw_ip, "ip", origin_path=origin_path)
+
+        def _mask_iban(match: re.Match[str]) -> str:
+            raw_iban = match.group(0)
+            if not _is_valid_iban(raw_iban):
+                return raw_iban
+            return self._vault.mask_value(raw_iban, "iban", origin_path=origin_path)
+
+        def _mask_card(match: re.Match[str]) -> str:
+            raw_card = match.group(0)
+            if not _is_valid_luhn(raw_card):
+                return raw_card
+            return self._vault.mask_value(raw_card, "card", origin_path=origin_path)
+
+        def _mask_phone(match: re.Match[str]) -> str:
+            raw_phone = match.group(0)
+            digits = sum(1 for ch in raw_phone if ch.isdigit())
+            if not (8 <= digits <= 15):
+                return raw_phone
+            return self._vault.mask_value(raw_phone, "phone", origin_path=origin_path)
+
         out = _EMAIL_RE.sub(_mask_email, out)
         out = _IPV4_RE.sub(_mask_ip, out)
+        out = _IPV6_RE.sub(_mask_ipv6, out)
+        out = _IBAN_RE.sub(_mask_iban, out)
+        out = _CARD_RE.sub(_mask_card, out)
+        out = _PHONE_RE.sub(_mask_phone, out)
         return out
 
     def scrub_output(self, text: str) -> str:
@@ -650,7 +789,8 @@ class Masker:
             origin_path=None,
             known_aliases=known_aliases,
         )
-        result = _scrub_b64_gzip_blobs(result, secrets)
+        result = _scrub_mixed_case_hex(result, secrets)
+        result = _scrub_b64_compressed_blobs(result, secrets)
         if getattr(self._config, "mask_pii", False):
             result = self._mask_pii(result, origin_path=None)
         return result

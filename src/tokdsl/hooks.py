@@ -89,13 +89,48 @@ def _is_template_only_env_cmd(cmd: str) -> bool:
     return all(any(m.lower().endswith(sfx) for sfx in _ENV_TEMPLATE_SUFFIXES) for m in matches)
 
 
+_INLINE_SCRIPT_SECRET_RE = re.compile(
+    r"(?:"
+    r"python3?\s+[^\n;|&]*-c\s+[^\n;|&]*(?:\.env|\.pem|\.ssh|id_rsa|id_ed25519|os\.environ)|"
+    r"node\s+[^\n;|&]*-e\s+[^\n;|&]*(?:\.env|\.pem|\.ssh|id_rsa|id_ed25519|process\.env)|"
+    r"(?:powershell|pwsh)(?:\.exe)?\s+[^\n;|&]*(?:-e(?:nc(?:odedcommand)?)?\s+|frombase64string)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _deobfuscate_quotes(cmd: str) -> str:
+    """Collapse trivial quote-concatenation like '.e\"\"nv' or ''.e''nv' for heuristic matching."""
+    return cmd.replace('""', "").replace("''", "")
+
+
 def _check_command_for_secret(cmd: str) -> str | None:
-    if isinstance(cmd, str) and _BASH_SECRET_CMD_RE.search(cmd):
-        # Allow inspecting harmless .env.example / .env.sample / .env.template files only.
-        if _is_template_only_env_cmd(cmd) and not _SECONDARY_NON_TEMPLATE_SECRET_RE.search(cmd):
-            return None
-        return "direct shell access to secret/env data"
+    if not isinstance(cmd, str):
+        return None
+    normalized = _deobfuscate_quotes(cmd)
+    for candidate in (cmd, normalized):
+        if _BASH_SECRET_CMD_RE.search(candidate):
+            # Allow inspecting harmless .env.example / .env.sample / .env.template files only.
+            if _is_template_only_env_cmd(candidate) and not _SECONDARY_NON_TEMPLATE_SECRET_RE.search(candidate):
+                return None
+            return "direct shell access to secret/env data"
+        if _INLINE_SCRIPT_SECRET_RE.search(candidate):
+            return "inline script access to secret/env data"
     return None
+
+
+def deny_malformed_hook(phase: str) -> dict[str, Any]:
+    """Build a fail-closed deny response when ``--fail-closed`` receives invalid JSON."""
+    msg = "S-len blocked malformed hook payload (--fail-closed)."
+    if phase == "cursor-pre":
+        return {"permission": "deny", "user_message": msg, "agent_message": msg}
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": msg,
+        }
+    }
 
 
 def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any] | None:

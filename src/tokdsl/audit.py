@@ -54,10 +54,20 @@ def _ensure_private_dir(directory: Path, label: str, *, chmod_existing: bool = F
             os.close(fd)
 
 
-class AuditLogger:
-    """Append-only JSONL audit logger (dirs 0o700, file 0o600, symlink-safe)."""
+_DEFAULT_MAX_AUDIT_BYTES = 10 * 1024 * 1024
+_DEFAULT_AUDIT_BACKUPS = 3
 
-    def __init__(self, audit_path: Path) -> None:
+
+class AuditLogger:
+    """Append-only JSONL audit logger with optional size rotation (dirs 0o700, file 0o600, symlink-safe)."""
+
+    def __init__(
+        self,
+        audit_path: Path,
+        *,
+        max_bytes: int = _DEFAULT_MAX_AUDIT_BYTES,
+        backup_count: int = _DEFAULT_AUDIT_BACKUPS,
+    ) -> None:
         raw_path = Path(audit_path).expanduser()
         if raw_path.is_symlink():
             raise PermissionError(f"Audit log must not be a symlink: {raw_path}")
@@ -65,6 +75,39 @@ class AuditLogger:
         self.audit_path = raw_path.parent.resolve() / raw_path.name
         if self.audit_path.is_symlink():
             raise PermissionError(f"Audit log must not be a symlink: {self.audit_path}")
+        self.max_bytes = max(0, int(max_bytes))
+        self.backup_count = max(0, int(backup_count))
+
+    def _rotate_if_needed(self, incoming_len: int) -> None:
+        if self.max_bytes <= 0 or self.backup_count <= 0:
+            return
+        try:
+            if self.audit_path.is_symlink() or not self.audit_path.exists():
+                return
+            if self.audit_path.stat().st_size + incoming_len <= self.max_bytes:
+                return
+        except OSError:
+            return
+        oldest = self.audit_path.parent / f"{self.audit_path.name}.{self.backup_count}"
+        try:
+            if oldest.exists() or oldest.is_symlink():
+                oldest.unlink()
+        except OSError:
+            pass
+        for idx in range(self.backup_count - 1, 0, -1):
+            src = self.audit_path.parent / f"{self.audit_path.name}.{idx}"
+            dst = self.audit_path.parent / f"{self.audit_path.name}.{idx + 1}"
+            try:
+                if src.exists() and not src.is_symlink():
+                    os.replace(src, dst)
+            except OSError:
+                pass
+        first = self.audit_path.parent / f"{self.audit_path.name}.1"
+        try:
+            if not self.audit_path.is_symlink():
+                os.replace(self.audit_path, first)
+        except OSError:
+            pass
 
     def log(
         self,
@@ -110,6 +153,7 @@ class AuditLogger:
             fchmod_safe(lock_fd, 0o600)
             lock_file(lock_fd, exclusive=True, blocking=True)
             acquired = True
+            self._rotate_if_needed(len(line))
 
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_BINARY
             # Explicit pre-open check covers Windows where O_NOFOLLOW is 0.

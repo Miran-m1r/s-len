@@ -457,7 +457,7 @@ def run_benchmark(
 def format_report(result: dict[str, Any]) -> str:
     """Format benchmark output as a compact human-readable table."""
     lines: list[str] = [
-        f"tokdsl v0.1 Offline Benchmark (prefix={result['mcp_prefix']})",
+        f"S-len v0.6.0 Offline Benchmark (prefix={result['mcp_prefix']})",
         "",
         "Workloads (o200k_base):",
         f"{'workload':<18} {'raw':>6} {'cmp':>6} {'saved':>6}",
