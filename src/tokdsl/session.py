@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterator
 
 from tokdsl._compat import (
+    O_BINARY,
     O_NOFOLLOW,
     chmod_safe,
     fchmod_safe,
@@ -41,7 +42,7 @@ def _index_to_slice_id(index: int) -> str:
 
 def _ensure_private_file(path: Path, label: str) -> None:
     try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | O_NOFOLLOW, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | O_NOFOLLOW | O_BINARY, 0o600)
     except OSError as exc:
         if is_symlink_loop_error(exc):
             raise ValueError(f"{label} must not be a symlink: {path}") from exc
@@ -68,17 +69,17 @@ def _unlink_session_files(db_path: Path, lock_path: Path | None) -> bool:
     try:
         db_path.unlink()
         removed_db = True
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
         pass
     for suffix in ("-wal", "-shm"):
         try:
             Path(f"{db_path}{suffix}").unlink()
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             pass
     if lock_path is not None:
         try:
             lock_path.unlink()
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             pass
     return removed_db
 
@@ -121,7 +122,7 @@ def prune_expired_sessions(
         stem = entry.name.removesuffix(".sqlite")
         lock_path = resolved_dir / f"{stem}.lock"
         try:
-            fd = os.open(lock_path, os.O_RDWR | O_NOFOLLOW)
+            fd = os.open(lock_path, os.O_RDWR | O_NOFOLLOW | O_BINARY)
         except FileNotFoundError:
             if _unlink_session_files(entry, None):
                 removed += 1
@@ -131,6 +132,7 @@ def prune_expired_sessions(
             continue
 
         acquired = False
+        should_unlink_lock = False
         try:
             try:
                 lock_file(fd, exclusive=True, blocking=False)
@@ -154,8 +156,9 @@ def prune_expired_sessions(
                     continue
             except FileNotFoundError:
                 continue
-            if _unlink_session_files(entry, lock_path):
+            if _unlink_session_files(entry, None):
                 removed += 1
+                should_unlink_lock = True
         finally:
             try:
                 if acquired:
@@ -163,6 +166,13 @@ def prune_expired_sessions(
             except OSError:
                 pass
             os.close(fd)
+        # Unlink the lock file only after closing its handle (Windows forbids
+        # deleting open files with WinError 32).
+        if should_unlink_lock:
+            try:
+                lock_path.unlink()
+            except (FileNotFoundError, PermissionError):
+                pass
     return removed
 
 
@@ -200,7 +210,7 @@ class SessionStore:
         fd: int | None = None
         for _ in range(_LOCK_MAX_RETRIES):
             try:
-                candidate = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | O_NOFOLLOW, 0o600)
+                candidate = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | O_NOFOLLOW | O_BINARY, 0o600)
             except OSError as exc:
                 if is_symlink_loop_error(exc):
                     raise ValueError(f"session lock file must not be a symlink: {self.lock_path}") from exc

@@ -9,7 +9,7 @@ It solves two problems at once:
 1. **Token waste on tool traffic:** Coding agents spend thousands of tokens reading verbose test outputs, stack traces, `git diff` outputs, logs, and repetitive shell commands. S-len compresses tool outputs locally, caches omitted lines in inspectable slices (`sl`), and exposes short, cross-tokenizer-optimized opcodes (`r`, `w`, `p`, `gs`, `gd`, `log`, `t`, `b`, `prs`, `pr`, `app`, `url`, `cb`, `env`, `http`, `run`).
 2. **Secret leakage to cloud LLMs:** Before secrets (`.env` credentials, API keys, URL passwords, PEM private keys, and configured internal identifiers) leave your machine, S-len deterministically masks them into opaque, letter-only aliases (`$ab`) backed by an AES-256-GCM vault keyed from macOS Keychain (or a `0600` fallback key file). Outbound responses are scrubbed for plain, URL-encoded, and Base64-encoded leaks.
 
-> **Opt-in boundary:** v0.1 does not hook or block built-in IDE tools (`bash` / `read_file`). The zero-leak guarantee applies strictly to traffic routed through `s-len` (`tokdsl`).
+> **Opt-in boundary:** Core MCP usage routes through `s-len` (`tokdsl`). Optional hybrid IDE hooks (`s-len init claude` / `s-len init cursor`) provide heuristic `PreToolUse` blocking for direct secret reads (`read_file`/shell), while `PostToolUse` appends a masked/compressed summary via `additionalContext` without rewriting raw IDE responses.
 
 ---
 
@@ -23,12 +23,12 @@ S-len intentionally targets **commands, structured outputs, repeated paths (`@a`
 
 ---
 
-## Key Features (v0.1)
+## Key Features (v0.1–v0.5)
 
 - **Cross-tokenizer-tuned DSL (`SKILL.md` ≤ 400 tokens):** Measured against `cl100k_base`, `o200k_base`, `o200k_harmony`, `single_digit_proxy` (Gemini/Qwen digit-splitting model), and `ctok` (`ctok_3`, `ctok_4.7`, `ctok_4.8`).
 - **LLM-friendly verbatim editing:** Supports counted blocks (`w path <<2`), heredocs (`w path <<EOF ... EOF` / `<<'END'`), and **count-free patches** (`p path` followed by `<<<FIND` / `===REPLACE` / `>>>END`).
 - **Actionable error hints:** Self-correcting 1-line errors for common mistakes (`fs`/`git`/`dev`/`raw` prefixes, `status`, `diff`, `cat`, `grep`, `pytest`, `python`, `head`, `tail`, `!cmd`, `x`/`x2`).
-- **Declarative `argv` macro engine (`shell=False`):** `fs`, `git`, `gh`, `dev`, `os` (macOS adapter), `net`, and allowlisted `raw` commands defined in `spec/macros.toml` with typed argument validation and trusted-root containment (including symlink-safe `fs.cp`).
+- **Declarative `argv` macro engine (`shell=False`):** `fs`, `git`, `gh`, `dev`, `os` (macOS/Linux/Windows adapters), `net`, and allowlisted `raw` commands defined in `spec/macros.toml` with typed argument validation and trusted-root containment (including symlink-safe `fs.cp`).
 - **Three-tier safety gating:**
   - `T0`: safe read-only / inspection ops
   - `T1`: workspace-contained mutations

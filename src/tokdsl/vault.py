@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from tokdsl._compat import (
+    O_BINARY,
     O_NOFOLLOW,
     check_mode_strict_safe,
     chmod_safe,
@@ -99,7 +100,7 @@ def _ensure_private_parent(parent: Path, label: str) -> None:
 
 def _read_existing_key_file(key_file: Path) -> bytes | None:
     try:
-        fd = os.open(key_file, os.O_RDONLY | O_NOFOLLOW)
+        fd = os.open(key_file, os.O_RDONLY | O_NOFOLLOW | O_BINARY)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -135,7 +136,7 @@ def _lock_key_file(resolved_path: Path) -> Iterator[None]:
     fd: int | None = None
     for _ in range(_OPEN_MAX_RETRIES):
         try:
-            candidate = os.open(lock_path, os.O_CREAT | os.O_RDWR | O_NOFOLLOW, 0o600)
+            candidate = os.open(lock_path, os.O_CREAT | os.O_RDWR | O_NOFOLLOW | O_BINARY, 0o600)
         except OSError as exc:
             if is_symlink_loop_error(exc):
                 raise PermissionError(f"Key lock file must not be a symlink: {lock_path}") from exc
@@ -197,7 +198,7 @@ def _write_key_file_atomic(resolved_path: Path, candidate: bytes) -> bytes | Non
             try:
                 fd = os.open(
                     attempt,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_BINARY,
                     0o600,
                 )
             except FileExistsError:
@@ -315,12 +316,12 @@ def load_or_create_master_key(
 def _ensure_private_vault_file(path: Path) -> None:
     for _ in range(_OPEN_MAX_RETRIES):
         try:
-            fd = os.open(path, os.O_RDWR | O_NOFOLLOW)
+            fd = os.open(path, os.O_RDWR | O_NOFOLLOW | O_BINARY)
         except FileNotFoundError:
             try:
                 fd = os.open(
                     path,
-                    os.O_RDWR | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | O_NOFOLLOW | O_BINARY,
                     0o600,
                 )
             except FileExistsError:

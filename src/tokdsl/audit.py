@@ -10,6 +10,7 @@ from pathlib import Path
 
 from tokdsl._compat import (
     IS_WINDOWS,
+    O_BINARY,
     O_DIRECTORY,
     O_NOFOLLOW,
     chmod_safe,
@@ -92,31 +93,48 @@ class AuditLogger:
         }
         line = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW
+        # Lock a sibling lock file rather than byte 0 of audit.jsonl so Windows
+        # mandatory byte locking never blocks concurrent stats/ui/audit readers.
+        lock_path = self.audit_path.parent / f"{self.audit_path.name}.lock"
+        if lock_path.is_symlink():
+            raise PermissionError(f"Audit lock must not be a symlink: {lock_path}")
+        lock_flags = os.O_RDWR | os.O_CREAT | O_NOFOLLOW | O_BINARY
         try:
-            fd = os.open(self.audit_path, flags, 0o600)
+            lock_fd = os.open(lock_path, lock_flags, 0o600)
         except OSError as exc:
             if is_symlink_loop_error(exc):
-                raise PermissionError(f"Audit log must not be a symlink: {self.audit_path}") from exc
+                raise PermissionError(f"Audit lock must not be a symlink: {lock_path}") from exc
             raise
         acquired = False
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise PermissionError(f"Audit log must be a regular file: {self.audit_path}")
-            fchmod_safe(fd, 0o600)
-            lock_file(fd, exclusive=True, blocking=True)
+            fchmod_safe(lock_fd, 0o600)
+            lock_file(lock_fd, exclusive=True, blocking=True)
             acquired = True
-            view = memoryview(line)
-            written = 0
-            while written < len(view):
-                n = os.write(fd, view[written:])
-                if n <= 0:
-                    raise OSError(f"Short write to audit log: {self.audit_path}")
-                written += n
+
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_BINARY
+            try:
+                fd = os.open(self.audit_path, flags, 0o600)
+            except OSError as exc:
+                if is_symlink_loop_error(exc):
+                    raise PermissionError(f"Audit log must not be a symlink: {self.audit_path}") from exc
+                raise
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise PermissionError(f"Audit log must be a regular file: {self.audit_path}")
+                fchmod_safe(fd, 0o600)
+                view = memoryview(line)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError(f"Short write to audit log: {self.audit_path}")
+                    written += n
+            finally:
+                os.close(fd)
         finally:
             try:
                 if acquired:
-                    unlock_file(fd)
+                    unlock_file(lock_fd)
             finally:
-                os.close(fd)
+                os.close(lock_fd)

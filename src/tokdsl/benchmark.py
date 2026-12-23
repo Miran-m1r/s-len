@@ -13,6 +13,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+from tokdsl._compat import chmod_safe
 from tokdsl.compressors import compress_output
 from tokdsl.config import load_config
 from tokdsl.engine import Engine
@@ -53,7 +54,7 @@ def _build_temp_engine(tmp_path: Path) -> tuple[Engine, Path, SessionStore]:
     state_dir.mkdir(parents=True, mode=0o700)
     cfg_path = cfg_dir / "config.toml"
     cfg_path.write_text("", encoding="utf-8")
-    os.chmod(cfg_path, 0o600)
+    chmod_safe(cfg_path, 0o600)
 
     cfg = load_config(config_path=cfg_path, cli_roots=[repo], state_dir=state_dir)
     engine = Engine(cfg, use_keychain=False, master_key=os.urandom(32))

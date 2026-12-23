@@ -82,7 +82,7 @@ def main() -> int:
             }[kind]
             out.append(
                 f'<text x="{x}" y="{y}" fill="{fill}" class="mono">'
-                f'<animate attributeName="opacity" from="0" to="1" begin="{delay}s" dur="0.25s" fill="freeze"/>'
+                f'<animate attributeName="opacity" from="0.2" to="1" begin="{delay}s" dur="0.3s" fill="freeze"/>'
                 f"{e(text)}</text>"
             )
         return "\n".join(out)
@@ -91,7 +91,7 @@ def main() -> int:
   <style>
     .title {{ font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
     .badge {{ font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
-    .mono {{ font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; opacity: 0; }}
+    .mono {{ font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; opacity: 1; }}
   </style>
   <rect width="920" height="416" rx="16" fill="#0d1117"/>
   <rect x="1" y="1" width="918" height="414" rx="15" fill="none" stroke="#30363d"/>

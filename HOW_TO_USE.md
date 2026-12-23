@@ -2,7 +2,7 @@
 
 This guide covers installing **S-len**, running it from the CLI, connecting it as an MCP server to AI coding agents, configuring security policies, and writing S-len directives.
 
-> **Note:** In v0.1, the project, language, and CLI command are named `s-len` (`tokdsl` is also kept as a CLI alias, and the internal Python module is `tokdsl`).
+> **Note:** The project, language, and CLI command are named `s-len` (`tokdsl` is also kept as a CLI alias, and the internal Python module is `tokdsl`).
 
 ---
 
@@ -210,7 +210,7 @@ Key options:
 
 - `trusted_roots = ["/path/to/your-repo"]` — Directories S-len may read/edit at `T0`/`T1`. Symlinks escaping trusted roots are blocked/escalated to `T2`.
 - `internal_identifiers = ["AcmeInternal", "ProjectCodename"]` — Company/internal terms deterministically masked on reads, diffs, logs, tests, HTTP responses, and `wrap` output.
-- `allowed_apps = ["Visual Studio Code"]` — macOS apps allowed via `app` at `T1` (empty allows any app name).
+- `allowed_apps = ["code"]` — App names/executables allowed via `app` at `T1` (empty allows any app name; on Windows use an executable name on `PATH` or full path rather than a display name).
 - `allowed_http_hosts = ["api.example.com"]` — Non-local hosts allowed for `net.http` (loopback `127.0.0.1`/`localhost` is `T0` for GET).
 - `allowed_http_headers = ["Authorization"]` — Custom HTTP header names allowed in an optional `<<<HEADERS ... >>>END_HEADERS` block on `net.http` (used with `<<EOF`).
 - `mask_pii = false` — Set `true` to anonymize `/Users/*/` & `/home/*/` → `~/` and mask external emails/public IPv4 addresses (loopback, private, RFC 5737, and `example.com` are exempt).
@@ -246,7 +246,7 @@ Key options:
 | `gh` | `pr "title" "body"` | Create pull request | `T2` |
 | `dev` | `t [path]` | Run tests (compressed `pytest`/`jest`/`cargo`/`go`) | `T1` |
 | `dev` | `b` | Run build | `T1` |
-| `os` | `app "Name"` | Open macOS app | `T1` |
+| `os` | `app "Name"` | Open application (macOS/Linux/Windows) | `T1` |
 | `os` | `url https://...` | Open URL | `T1` |
 | `os` | `cb` | Read clipboard | `T2` |
 | `meta` | `def @a value` | Define session alias (`@a` and `@a/sub` expand in args) | `T0` |

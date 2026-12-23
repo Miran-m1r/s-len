@@ -21,6 +21,7 @@ IS_WINDOWS = sys.platform == "win32"
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+O_BINARY = getattr(os, "O_BINARY", 0)
 ELOOP = getattr(errno, "ELOOP", None)
 
 

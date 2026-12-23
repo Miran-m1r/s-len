@@ -23,16 +23,29 @@ _SECRET_PATH_RE = re.compile(
 _SECRET_EXTS = (".pem", ".key", ".p12", ".pfx")
 _CMD_OPT_BIN_RE = r"(?:/(?:usr|opt|bin|sbin)(?:/[A-Za-z0-9._-]+)*/)?"
 _BASH_SECRET_CMD_RE = re.compile(
-    rf"(?:^|[;&|\n`]\s*|\$\(\s*){_CMD_OPT_BIN_RE}(?:"
+    rf"\$env:(?!PATH\b|HOME\b|USERPROFILE\b|TEMP\b|TMP\b|PWD\b)[A-Za-z_][A-Za-z0-9_]*|"
+    rf"(?:^|[;&|\n`]\s*|\$\(\s*|(?:cmd(?:\.exe)?\s+/c|(?:powershell|pwsh)(?:\.exe)?(?:\s+-[A-Za-z]+)*)\s+['\"]?)"
+    rf"{_CMD_OPT_BIN_RE}(?:"
     r"printenv\b|"
     r"env(?:\s+-[A-Za-z0-9]+)*\s*(?:$|[|;&>\n`)])|"
-    r"(?:gci|get-childitem)\s+env:?|"
+    r"set\s*(?:$|[|;&>\n`)'\"])|"
+    r"(?:gci|get-childitem|dir|ls|get-item|gi)\s+(?:-[A-Za-z]+\s+)*env:?|"
     r"(?:source|\.)\s+[^\n;|&`)]*\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[\s/'\"\\`);|&`])|"
     r"(?:cat|head|tail|less|more|sed|awk|grep|rg|bat|strings|base64|xxd|od|cp|mv|scp|curl|"
-    r"type|get-content|gc|select-string|sls|findstr)\b[^\n;|&`)]*(?:"
+    r"type|get-content|gc|select-string|sls|findstr|copy|move|xcopy|robocopy)\b[^\n;|&`)]*(?:"
     r"(?:^|[\s/'\"\\=])\.env(?:rc|\.[A-Za-z0-9_-]+)?(?=$|[\s/'\"\\`);|&`])|"
     r"\.(?:pem|key|p12|pfx)(?=$|[\s/'\"\\`);|&`])|"
     r"(?:~/|^|[\s/'\"\\=])\.ssh[/\\]|id_rsa|id_ed25519|\.aws[/\\]credentials|\.netrc))",
+    re.IGNORECASE,
+)
+_SECONDARY_NON_TEMPLATE_SECRET_RE = re.compile(
+    r"printenv\b|"
+    r"(?:^|[;&|\n`]\s*)env(?:\s+-[A-Za-z0-9]+)*\s*(?:$|[|;&>\n`)])|"
+    r"(?:^|[;&|\n`]\s*)set\s*(?:$|[|;&>\n`)'\"])|"
+    r"(?:gci|get-childitem|dir|ls|get-item|gi)\s+(?:-[A-Za-z]+\s+)*env:?|"
+    r"\$env:(?!PATH\b|HOME\b|USERPROFILE\b|TEMP\b|TMP\b|PWD\b)[A-Za-z_][A-Za-z0-9_]*|"
+    r"\.(?:pem|key|p12|pfx)(?=$|[\s/'\"\\`);|&`])|"
+    r"\.ssh[/\\]|id_rsa|id_ed25519|\.aws[/\\]credentials|\.netrc",
     re.IGNORECASE,
 )
 _ENV_REF_IN_CMD_RE = re.compile(
@@ -76,6 +89,15 @@ def _is_template_only_env_cmd(cmd: str) -> bool:
     return all(any(m.lower().endswith(sfx) for sfx in _ENV_TEMPLATE_SUFFIXES) for m in matches)
 
 
+def _check_command_for_secret(cmd: str) -> str | None:
+    if isinstance(cmd, str) and _BASH_SECRET_CMD_RE.search(cmd):
+        # Allow inspecting harmless .env.example / .env.sample / .env.template files only.
+        if _is_template_only_env_cmd(cmd) and not _SECONDARY_NON_TEMPLATE_SECRET_RE.search(cmd):
+            return None
+        return "direct shell access to secret/env data"
+    return None
+
+
 def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Return a Claude Code deny response for high-risk secret reads, else None (allow)."""
     if not isinstance(payload, dict):
@@ -96,13 +118,8 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any] | None:
                     break
     elif tool_name in ("Bash", "bash", "run_command", "Shell"):
         cmd = tool_input.get("command") or tool_input.get("CommandLine") or ""
-        if isinstance(cmd, str) and _BASH_SECRET_CMD_RE.search(cmd):
-            # Allow inspecting harmless .env.example / .env.sample / .env.template files.
-            if not (
-                _is_template_only_env_cmd(cmd)
-                and not re.search(r"printenv\b|(?:^|[;&|]\s*)env\s*(?:$|[|;&>])|\.pem|\.key|\.ssh|id_rsa|id_ed25519|\.aws/credentials|\.netrc", cmd, re.IGNORECASE)
-            ):
-                reason = "direct shell access to secret/env data"
+        if isinstance(cmd, str):
+            reason = _check_command_for_secret(cmd)
 
     if reason is None:
         return None
@@ -115,6 +132,34 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any] | None:
                 "(e.g. 'r .env' or 'env' for variable names only) so secrets stay masked locally."
             ),
         }
+    }
+
+
+def evaluate_cursor_hook(payload: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate a native Cursor beforeShellExecution/beforeReadFile hook payload."""
+    reason: str | None = None
+    if isinstance(payload, dict):
+        cmd = payload.get("command")
+        if isinstance(cmd, str):
+            reason = _check_command_for_secret(cmd)
+        if reason is None:
+            for key in ("file_path", "path"):
+                val = payload.get(key)
+                if isinstance(val, str):
+                    hit = _is_secret_path(val)
+                    if hit is not None:
+                        reason = hit
+                        break
+    if reason is None:
+        return {"permission": "allow"}
+    msg = (
+        f"S-len blocked {reason}. Use mcp__s-len__x instead "
+        "(e.g. 'r .env' or 'env' for variable names only) so secrets stay masked locally."
+    )
+    return {
+        "permission": "deny",
+        "user_message": msg,
+        "agent_message": msg,
     }
 
 
@@ -136,7 +181,7 @@ def process_post_tool_use(payload: dict[str, Any], engine: Any) -> dict[str, Any
     if not isinstance(payload, dict):
         return None
     tool_name = str(payload.get("tool_name") or "")
-    if tool_name not in ("Bash", "bash", "run_command"):
+    if tool_name not in ("Bash", "bash", "run_command", "Shell"):
         return None
     raw = _extract_response_text(payload.get("tool_response"))
     if not raw or not raw.strip():
@@ -258,7 +303,7 @@ def build_cursor_hooks_config(
     if not isinstance(hooks, dict):
         hooks = {}
         merged["hooks"] = hooks
-    pre_cmd = _format_hook_cmd(command, "pre", root_str, platform=platform)
+    pre_cmd = _format_hook_cmd(command, "cursor-pre", root_str, platform=platform)
     for event in ("beforeShellExecution", "beforeReadFile"):
         entries = hooks.get(event)
         if not isinstance(entries, list):

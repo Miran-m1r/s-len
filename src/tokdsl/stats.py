@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import os
 import stat
 import sys
@@ -17,6 +18,16 @@ from typing import Any
 from tokdsl._compat import O_NOFOLLOW, O_NONBLOCK, is_symlink_loop_error
 
 _DEFAULT_RATE_PER_MILLION = 3.0
+_CSP_HEADER = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none';"
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return default
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -40,6 +51,8 @@ def load_audit_records(
     """Read redacted JSONL audit entries safely, refusing symlinks and non-regular files."""
     if since_days is not None and since_days <= 0:
         raise ValueError("--since must be a positive integer")
+    if audit_path.parent.is_symlink():
+        raise PermissionError(f"Audit log directory must not be a symlink: {audit_path.parent}")
     if audit_path.is_symlink():
         raise PermissionError(f"Audit log must not be a symlink: {audit_path}")
     if not audit_path.exists():
@@ -83,8 +96,8 @@ def compute_stats(
     rate_per_million: float = _DEFAULT_RATE_PER_MILLION,
 ) -> dict[str, Any]:
     """Aggregate token savings, tier counts, top ops, daily buckets, and recent calls."""
-    if rate_per_million < 0:
-        raise ValueError("--rate must be non-negative")
+    if not math.isfinite(rate_per_million) or rate_per_million < 0:
+        raise ValueError("--rate must be a finite non-negative number")
     total_calls = 0
     ok_calls = 0
     error_calls = 0
@@ -101,13 +114,13 @@ def compute_stats(
 
     for rec in records:
         total_calls += 1
-        exit_code = int(rec.get("exit_code", 0) or 0)
+        exit_code = _safe_int(rec.get("exit_code"), 0)
         if exit_code == 0:
             ok_calls += 1
         else:
             error_calls += 1
-        raw_tok = max(0, int(rec.get("raw_tokens", 0) or 0))
-        cmp_tok = max(0, int(rec.get("compressed_tokens", 0) or 0))
+        raw_tok = max(0, _safe_int(rec.get("raw_tokens"), 0))
+        cmp_tok = max(0, _safe_int(rec.get("compressed_tokens"), 0))
         raw_total += raw_tok
         cmp_total += cmp_tok
 
@@ -166,14 +179,14 @@ def compute_stats(
 
     recent = []
     for rec in reversed(records[-25:]):
-        r_tok = max(0, int(rec.get("raw_tokens", 0) or 0))
-        c_tok = max(0, int(rec.get("compressed_tokens", 0) or 0))
+        r_tok = max(0, _safe_int(rec.get("raw_tokens"), 0))
+        c_tok = max(0, _safe_int(rec.get("compressed_tokens"), 0))
         recent.append(
             {
                 "ts": str(rec.get("ts") or ""),
                 "op": str(rec.get("op") or ""),
                 "tier": str(rec.get("tier") or ""),
-                "exit_code": int(rec.get("exit_code", 0) or 0),
+                "exit_code": _safe_int(rec.get("exit_code"), 0),
                 "raw_tokens": r_tok,
                 "compressed_tokens": c_tok,
                 "saved_tokens": r_tok - c_tok,
@@ -285,13 +298,14 @@ def render_dashboard_html(summary: dict[str, Any]) -> str:
 
     op_rows = []
     for row in summary.get("by_op") or []:
+        saved_cls = "accent" if row["saved_tokens"] > 0 else ("bad" if row["saved_tokens"] < 0 else "muted")
         op_rows.append(
             "<tr>"
             f"<td><code>{e(row['op'])}</code></td>"
             f'<td class="num">{row["calls"]:,}</td>'
             f'<td class="num">{row["raw_tokens"]:,}</td>'
             f'<td class="num">{row["compressed_tokens"]:,}</td>'
-            f'<td class="num accent">{row["saved_tokens"]:,}</td>'
+            f'<td class="num {saved_cls}">{row["saved_tokens"]:,}</td>'
             f'<td class="num">{row["savings_pct"]:.1f}%</td>'
             "</tr>"
         )
@@ -302,6 +316,7 @@ def render_dashboard_html(summary: dict[str, Any]) -> str:
         ts_short = row["ts"].replace("T", " ")[:19]
         status_cls = "ok" if row["exit_code"] == 0 else "bad"
         status_txt = "ok" if row["exit_code"] == 0 else f"exit {row['exit_code']}"
+        saved_cls = "accent" if row["saved_tokens"] > 0 else ("bad" if row["saved_tokens"] < 0 else "muted")
         recent_rows.append(
             "<tr>"
             f'<td class="mono muted">{e(ts_short)}</td>'
@@ -309,7 +324,7 @@ def render_dashboard_html(summary: dict[str, Any]) -> str:
             f'<td><span class="pill">{e(row["tier"])}</span></td>'
             f'<td><span class="pill {status_cls}">{e(status_txt)}</span></td>'
             f'<td class="num">{row["raw_tokens"]:,} → {row["compressed_tokens"]:,}</td>'
-            f'<td class="num accent">{row["saved_tokens"]:,}</td>'
+            f'<td class="num {saved_cls}">{row["saved_tokens"]:,}</td>'
             "</tr>"
         )
     recent_body = "".join(recent_rows) or '<tr><td colspan="6" class="muted">No calls yet</td></tr>'
@@ -323,6 +338,7 @@ def render_dashboard_html(summary: dict[str, Any]) -> str:
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{html.escape(_CSP_HEADER, quote=True)}">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>S-len Token Savings Dashboard</title>
 <style>
@@ -510,14 +526,14 @@ def serve_dashboard(
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'none'; style-src 'unsafe-inline'; img-src data:;",
-            )
+            self.send_header("Content-Security-Policy", _CSP_HEADER)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return

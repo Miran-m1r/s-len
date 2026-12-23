@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from tokdsl._compat import (
+    O_BINARY,
     O_NOFOLLOW,
     O_NONBLOCK,
     fchmod_safe,
@@ -170,7 +171,11 @@ def _cmd_trim(args: argparse.Namespace) -> int:
 def _cmd_hook(args: argparse.Namespace) -> int:
     import json
 
-    from tokdsl.hooks import evaluate_pre_tool_use, process_post_tool_use
+    from tokdsl.hooks import (
+        evaluate_cursor_hook,
+        evaluate_pre_tool_use,
+        process_post_tool_use,
+    )
 
     raw = sys.stdin.read()
     try:
@@ -180,6 +185,8 @@ def _cmd_hook(args: argparse.Namespace) -> int:
         return 0
     if args.phase == "pre":
         reply = evaluate_pre_tool_use(payload)
+    elif args.phase == "cursor-pre":
+        reply = evaluate_cursor_hook(payload)
     else:
         engine = _build_engine(args)
         reply = process_post_tool_use(payload, engine)
@@ -199,7 +206,17 @@ def _load_json_object_safe(path: Path, label: str) -> dict:
     if not path.exists():
         return {}
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW | O_BINARY)
+    except OSError as exc:
+        if is_symlink_loop_error(exc):
+            raise PermissionError(f"{label} file must not be a symlink: {path}") from exc
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise PermissionError(f"{label} file must be a regular file: {path}")
+        raw_text = fh.read()
+    try:
+        loaded = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
     if not isinstance(loaded, dict):
@@ -208,15 +225,41 @@ def _load_json_object_safe(path: Path, label: str) -> dict:
 
 
 def _write_text_atomic_private(path: Path, text: str) -> None:
+    import secrets
+
+    if path.parent.is_symlink():
+        raise PermissionError(f"Output dir must not be a symlink: {path.parent}")
+    if path.is_symlink():
+        raise PermissionError(f"Output file must not be a symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | O_NOFOLLOW, 0o600)
+    data = text.encode("utf-8")
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_NOFOLLOW | O_BINARY, 0o600)
     try:
         fchmod_safe(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(f"Short write creating {tmp_path}")
+            written += n
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        if path.is_symlink():
+            raise PermissionError(f"Output file must not be a symlink: {path}")
+        os.replace(tmp_path, path)
     except Exception:
         try:
-            os.close(fd)
+            tmp_path.unlink()
         except OSError:
             pass
         raise
@@ -233,6 +276,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
     )
 
     root = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
+    if not args.dry_run and not root.is_dir():
+        raise FileNotFoundError(f"Root directory does not exist: {root}")
     targets: list[tuple[Path, str, str]] = []
 
     if args.target == "claude":
@@ -315,11 +360,11 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     html_body = render_dashboard_html(summary)
     if args.output:
         out_path = Path(args.output).expanduser()
-        if out_path.is_symlink():
-            raise PermissionError(f"Output path must not be a symlink: {out_path}")
         _write_text_atomic_private(out_path, html_body)
         print(f"ok ui -> {out_path}")
         return 0
+    if not (0 <= args.port <= 65535):
+        raise ValueError(f"--port must be between 0 and 65535 (got {args.port})")
     return serve_dashboard(html_body, port=args.port, open_browser=not args.no_open)
 
 
@@ -429,8 +474,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_trim.add_argument("--stats", action="store_true", help="Print token stats to stderr")
     p_trim.set_defaults(func=_cmd_trim)
 
-    p_hook = sub.add_parser("hook", help="Claude Code PreToolUse / PostToolUse hook handler")
-    p_hook.add_argument("phase", choices=("pre", "post"))
+    p_hook = sub.add_parser("hook", help="Claude Code / Cursor hook handler")
+    p_hook.add_argument("phase", choices=("pre", "post", "cursor-pre"))
     _add_config_args(p_hook, with_roots=True)
     p_hook.set_defaults(func=_cmd_hook)
 

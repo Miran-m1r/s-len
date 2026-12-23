@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from tokdsl._compat import (
+    O_BINARY,
     O_NOFOLLOW,
     O_NONBLOCK,
     fchmod_safe,
@@ -566,7 +567,7 @@ def _run_argv(
 
 def _read_regular_file_bytes(resolved: Path) -> tuple[bytes | None, str | None]:
     """Read a regular file without following a leaf symlink; sniff null bytes in first 8192B."""
-    flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK
+    flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_BINARY
     try:
         fd = os.open(resolved, flags)
     except FileNotFoundError:
@@ -606,7 +607,7 @@ def _read_regular_file_bytes(resolved: Path) -> tuple[bytes | None, str | None]:
 def _write_no_symlink(resolved: Path, data: bytes, *, create: bool = True) -> None:
     if create:
         resolved.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | O_NOFOLLOW | O_NONBLOCK
+    flags = os.O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_BINARY
     if create:
         flags |= os.O_CREAT
     fd = os.open(resolved, flags, 0o600)
@@ -1228,13 +1229,13 @@ def _mkdir_no_symlink(path: Path, ctx: _ExecCtx, *, preview: str) -> None:
 
 
 def _copy_file_no_symlink(src: Path, dst: Path) -> None:
-    read_flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK
+    read_flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_BINARY
     src_fd = os.open(src, read_flags)
     try:
         src_st = os.fstat(src_fd)
         if not stat.S_ISREG(src_st.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", str(src))
-        write_flags = os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_NONBLOCK
+        write_flags = os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_BINARY
         dst_fd = os.open(dst, write_flags, 0o600)
         try:
             dst_st = os.fstat(dst_fd)
@@ -1782,11 +1783,28 @@ def _build_os_url_open_argv(target_url: str, *, platform: str = sys.platform) ->
     return ["xdg-open", target_url], None
 
 
+def _filter_netstat_port(output: str, port_num: int) -> str:
+    """Filter ``netstat -ano -p TCP`` rows to LISTENING sockets matching ``port_num``."""
+    target_suffix = f":{port_num}"
+    matched: list[str] = []
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        if parts[0].upper() != "TCP":
+            continue
+        if parts[3].upper() != "LISTENING":
+            continue
+        if parts[1].endswith(target_suffix):
+            matched.append(line)
+    return "\n".join(matched)
+
+
 def _build_os_reveal_argv(resolved: Path, *, platform: str = sys.platform) -> list[str]:
     if platform == "darwin":
         return ["open", "-R", "--", str(resolved)]
     if platform == "win32":
-        return ["explorer.exe", f"/select,{resolved}"]
+        return ["explorer.exe", f'/select,"{resolved}"']
     return ["xdg-open", str(resolved.parent)]
 
 
@@ -1849,7 +1867,11 @@ def _build_os_clip_set_argv(*, platform: str = sys.platform) -> list[str]:
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+            (
+                "[Console]::InputEncoding=[Text.Encoding]::UTF8; "
+                "$v=[Console]::In.ReadToEnd(); "
+                "if ($v.Length -eq 0) { Set-Clipboard -Value $null } else { Set-Clipboard -Value $v }"
+            ),
         ]
     return _linux_clip_set_argv()
 
@@ -1868,6 +1890,8 @@ def _handle_os_app_open(ctx: _ExecCtx) -> MacroResult:
             preview=f"{ctx.spec.op} {safe_name}",
             reason=f"app {safe_name!r} not in allowed_apps",
         )
+    if sys.platform == "win32" and "://" in safe_name:
+        raise ValueError("use 'url' op for URLs instead of 'app'")
     argv, extra_env = _build_os_app_open_argv(safe_name)
     return _run_argv(
         argv,
@@ -1896,13 +1920,26 @@ def _handle_os_url_open(ctx: _ExecCtx) -> MacroResult:
 def _handle_os_reveal(ctx: _ExecCtx) -> MacroResult:
     (raw_path,) = ctx.parsed_args
     _, resolved, tier = _check_fs_path(ctx, raw_path)
-    return _run_argv(
+    res = _run_argv(
         _build_os_reveal_argv(resolved),
         cwd=None,
         timeout=ctx.timeout,
         tier=tier,
         compressor=ctx.spec.output_compressor,
     )
+    # explorer.exe famously returns exit code 1 even when opening succeeds.
+    if sys.platform == "win32" and res.exit_code == 1 and not res.stderr and resolved.exists():
+        return MacroResult(
+            ok=True,
+            exit_code=0,
+            stdout=res.stdout or f"revealed {resolved}",
+            stderr="",
+            redacted_argv=res.redacted_argv,
+            tier=res.tier,
+            compressor=res.compressor,
+            already_masked=res.already_masked,
+        )
+    return res
 
 
 def _handle_os_ps(ctx: _ExecCtx) -> MacroResult:
@@ -1917,13 +1954,27 @@ def _handle_os_ps(ctx: _ExecCtx) -> MacroResult:
 
 def _handle_os_port(ctx: _ExecCtx) -> MacroResult:
     (port_num,) = ctx.parsed_args
-    return _run_argv(
-        _build_os_port_argv(port_num),
+    argv = _build_os_port_argv(port_num)
+    res = _run_argv(
+        argv,
         cwd=None,
         timeout=ctx.timeout,
         tier=ctx.spec.risk_tier,
         compressor=ctx.spec.output_compressor,
     )
+    if argv and argv[0].lower().endswith(("netstat", "netstat.exe")) and res.ok:
+        filtered = _filter_netstat_port(res.stdout, port_num)
+        return MacroResult(
+            ok=True,
+            exit_code=0,
+            stdout=filtered,
+            stderr=res.stderr,
+            redacted_argv=res.redacted_argv,
+            tier=res.tier,
+            compressor=res.compressor,
+            already_masked=res.already_masked,
+        )
+    return res
 
 
 def _handle_os_kill(ctx: _ExecCtx) -> MacroResult:
