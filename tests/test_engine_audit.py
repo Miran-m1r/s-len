@@ -290,7 +290,8 @@ def test_engine_tightens_existing_config_dir_and_rejects_symlink(tmp_path: Path)
         cli_roots=[root],
     )
     Engine(shared_cfg, use_keychain=False, master_key=b"\x12" * 32)
-    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    if sys.platform != "win32":
+        assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
 
     link_cfg = tmp_path / "link_cfg"
     link_cfg.symlink_to(existing_cfg_dir)

@@ -112,6 +112,9 @@ class AuditLogger:
             acquired = True
 
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW | O_BINARY
+            # Explicit pre-open check covers Windows where O_NOFOLLOW is 0.
+            if self.audit_path.is_symlink():
+                raise PermissionError(f"Audit log must not be a symlink: {self.audit_path}")
             try:
                 fd = os.open(self.audit_path, flags, 0o600)
             except OSError as exc:

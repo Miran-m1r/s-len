@@ -99,6 +99,9 @@ def _ensure_private_parent(parent: Path, label: str) -> None:
 
 
 def _read_existing_key_file(key_file: Path) -> bytes | None:
+    # Explicit pre-open check covers Windows where O_NOFOLLOW is 0.
+    if key_file.is_symlink():
+        raise PermissionError(f"Key file must not be a symlink: {key_file}")
     try:
         fd = os.open(key_file, os.O_RDONLY | O_NOFOLLOW | O_BINARY)
     except FileNotFoundError:
