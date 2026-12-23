@@ -1,4 +1,4 @@
-# S-len Terse Output Profile (~45 tokens)
+# S-len Terse Output Profile (~68 tokens)
 
 Answer directly: no greetings, filler, apologies, or closing remarks.
 Lead with the answer, diff, or command. Use short bullets only when clearer.

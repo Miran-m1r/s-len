@@ -657,7 +657,7 @@ def _compress_diff(
             new_path = header_match.group(3) or header_match.group(4)
             current_headers = {old_path, new_path}
             out.append(_fold_roots(line, roots))
-            if _is_generated_diff_path(new_path) or _is_generated_diff_path(old_path):
+            if _is_generated_diff_path(new_path) and _is_generated_diff_path(old_path):
                 skip_section = [line]
                 skip_adds = 0
                 skip_dels = 0

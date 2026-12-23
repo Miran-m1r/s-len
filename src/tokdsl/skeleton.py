@@ -15,7 +15,7 @@ _JS_SIG_RE = re.compile(
     r"|type\s+[A-Za-z_$][\w$]*\s*="
     r"|enum\s+[A-Za-z_$][\w$]*"
     r"|(?:async\s+)?function\s*\*?\s*[A-Za-z_$][\w$]*\s*(?:<[^>]*>)?\s*\([^)]*\)(?:\s*:\s*[^{;]+)?"
-    r"|const\s+[A-Za-z_$][\w$]*\s*(?::\s*[^=]+)?=\s*(?:async\s*)?\([^)]*\)\s*(?::\s*[^=]+)?=>"
+    r"|const\s+[A-Za-z_$][\w$]*\s*(?::\s*[^\s=][^=]{0,120})?=\s*(?:async\s*)?\([^)]{0,160}\)\s*(?::\s*[^\s=][^=]{0,120})?=>"
     r")"
 )
 _JS_CONST_RE = re.compile(r"^(?:export\s+)?const\s+([A-Z][A-Z0-9_]{2,})\s*=\s*(.+?);?\s*$")
@@ -31,7 +31,7 @@ def _first_doc_line(node: ast.AST) -> str | None:
     return first[:80] + "..." if len(first) > 80 else first
 
 
-def _format_py_signature(node: ast.FunctionDef | ast.AsyncFunctionDef, src_lines: list[str]) -> str:
+def _format_py_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
     try:
         args = ast.unparse(node.args)
@@ -96,13 +96,13 @@ def _extract_python_skeleton(text: str, display_path: str) -> str | None:
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     mend = getattr(item, "end_lineno", item.lineno) or item.lineno
-                    sig = _format_py_signature(item, src_lines)
+                    sig = _format_py_signature(item)
                     mdoc = _first_doc_line(item)
                     mdoc_note = f" | {mdoc}" if mdoc else ""
                     out.append(f"  {sig}:  # L{item.lineno}-L{mend}{mdoc_note}")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             end = getattr(node, "end_lineno", node.lineno) or node.lineno
-            sig = _format_py_signature(node, src_lines)
+            sig = _format_py_signature(node)
             doc = _first_doc_line(node)
             doc_note = f" | {doc}" if doc else ""
             out.append(f"{sig}:  # L{node.lineno}-L{end}{doc_note}")
@@ -122,6 +122,8 @@ def _extract_js_skeleton(text: str, display_path: str) -> str | None:
     hits: list[str] = []
     for idx, line in enumerate(lines, start=1):
         stripped = line.rstrip()
+        if len(stripped) > 500:
+            continue
         cm = _JS_CONST_RE.match(stripped)
         if cm:
             val = cm.group(2).strip()

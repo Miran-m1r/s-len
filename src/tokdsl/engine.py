@@ -545,7 +545,7 @@ class Engine:
             session.set_read_cache(cache_key, digest, line_count, slice_id, masked_text, saw_full=True)
             return masked_text
 
-        if prev is not None and prev["sha256"] == digest and prev.get("saw_full", True):
+        if prev is not None and prev["sha256"] == digest and prev.get("saw_full", False):
             return f"unchanged {raw_path} ({line_count}L, slice:{prev['slice_id']}; r {raw_path} full)"
 
         prev_saw_full = bool(prev is not None and prev.get("saw_full", False))

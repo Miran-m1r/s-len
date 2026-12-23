@@ -93,7 +93,7 @@ s-len trim --mode in --stats <<< "Could you please fix auth.py without changing 
 s-len trim --mode out --lang auto --stats < assistant_reply.txt
 ```
 
-Use [`TERSE.md`](TERSE.md) (~45 tokens) alongside [`SKILL.md`](SKILL.md) to reduce expensive model output tokens at generation time.
+Use [`TERSE.md`](TERSE.md) (~68 tokens) alongside [`SKILL.md`](SKILL.md) to reduce expensive model output tokens at generation time.
 
 Read large files safely with AST/signature skeletons and hash-based caching:
 

@@ -44,12 +44,15 @@ def _compact_paragraph(
     max_section_lines: int,
 ) -> str:
     processed: list[str] = []
-    for line in lines:
+    for idx, line in enumerate(lines):
         if _ENVELOPE_NOISE_RE.match(line) and not _MUST_KEEP_RE.search(line):
             continue
-        cleaned_fluff = trim_assistant_fluff(line)
-        if not cleaned_fluff.strip():
-            continue
+        if _MUST_KEEP_RE.search(line):
+            cleaned_fluff = line
+        else:
+            cleaned_fluff = trim_assistant_fluff(line, strip_open_prefix=(idx == 0))
+            if not cleaned_fluff.strip():
+                continue
         cleaned = _fold_ids(_fold_timestamps(_fold_roots(cleaned_fluff.rstrip(), roots)))
         processed.append(cleaned)
 

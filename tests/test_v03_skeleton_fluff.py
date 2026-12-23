@@ -214,3 +214,73 @@ def test_engine_sk_and_read_cache_unchanged_diff_and_full(tmp_path: Path):
     assert proc.returncode == 0
     assert "run tests in auth.py" in proc.stdout
     assert "trim o200k_base:" in proc.stderr
+
+
+def test_v03_review_regressions_redos_lang_rename_and_migration(tmp_path: Path):
+    import sqlite3
+    import time
+
+    # 1. ReDoS-free fluff closers & JS skeleton regex
+    t0 = time.monotonic()
+    evil_fluff = "a" + (" ,!." * 4000) + "x"
+    assert trim_input(evil_fluff) == evil_fluff
+    assert time.monotonic() - t0 < 0.5
+
+    t1 = time.monotonic()
+    evil_js = "\n".join([f"const a{i}: " + (" " * 5000) + "x" for i in range(20)])
+    extract_skeleton(evil_js, "big.ts", min_lines=1)
+    assert time.monotonic() - t1 < 0.5
+
+    # 2. Rename from lockfile -> source file MUST keep source diff lines
+    rename_diff = (
+        "diff --git a/package-lock.json b/src/app.py\n"
+        "--- a/package-lock.json\n"
+        "+++ b/src/app.py\n"
+        "@@ -1,1 +1,1 @@\n"
+        "-old\n"
+        "+REAL_CODE_CHANGE = 42\n"
+    )
+    rename_out = compress_output(rename_diff, "diff")
+    assert "REAL_CODE_CHANGE = 42" in rename_out
+    assert "lockfile/gen" not in rename_out
+
+    # 3. trim_assistant_fluff honors lang & compact_context strips prefix only on line 0
+    assert "Great question!" in trim_assistant_fluff("Great question!\nAnswer.", lang="tr")
+    assert "Harika soru!" in trim_assistant_fluff("Harika soru!\nCevap.", lang="en")
+    mid = compact_context("Sure, check this.\nOf course, do NOT delete $ab.\nAbsolutely, run tests.")
+    assert "Sure," not in mid and "Absolutely, run tests." in mid and "do NOT delete $ab" in mid
+
+    # 4. Unclosed fence & quoted start & Turkish uppercase negation / hazır misin
+    unclosed = "Please fix:\n```python\nplease keep me\nprint(1)\n"
+    assert "please keep me" in trim_input(unclosed)
+    quoted = '"please keep this"\nplease keep trailing'
+    assert trim_input(quoted) == quoted
+    tr_neg = "Lütfen bunu DEĞİL HARİÇ tut, hazır misin?"
+    assert "DEĞİL" in trim_input(tr_neg) and "HARİÇ" in trim_input(tr_neg)
+    assert "hazır misin" in trim_input("hazır misin?")
+
+    # 5. read_cache migration adds missing saw_full column safely
+    sdir = tmp_path / "mig"
+    sdir.mkdir(mode=0o700)
+    db = sdir / "old.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE read_cache (path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, line_count INTEGER NOT NULL, slice_id TEXT NOT NULL, masked_text TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO read_cache VALUES ('/a', 'h', 10, 'a', 'body')")
+    os.chmod(db, 0o600)
+    migrated = SessionStore(sdir, "old")
+    entry = migrated.get_read_cache("/a")
+    assert entry is not None and entry["saw_full"] is True
+
+    # 6. Cross-session isolation & sk symlink escape rejection
+    eng, repo = _make_engine(tmp_path)
+    mod = repo / "m.py"
+    mod.write_text(_big_python_module(), encoding="utf-8")
+    assert eng.execute(f"r {mod}", session_id="sa").startswith('import os')
+    assert eng.execute(f"r {mod}", session_id="sa").startswith("unchanged ")
+    assert eng.execute(f"r {mod}", session_id="sb").startswith('import os')
+    escape = repo / "esc.py"
+    escape.symlink_to("/etc/passwd")
+    assert eng.execute(f"sk {escape}", allow_t2=False, session_id="sa").startswith("err need_t2 ")
+

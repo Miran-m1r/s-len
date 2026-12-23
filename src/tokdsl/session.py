@@ -291,6 +291,11 @@ class SessionStore:
                     )
                     """
                 )
+                cols = {row[1] for row in conn.execute("PRAGMA table_info(read_cache)").fetchall()}
+                if "saw_full" not in cols:
+                    conn.execute(
+                        "ALTER TABLE read_cache ADD COLUMN saw_full INTEGER NOT NULL DEFAULT 1"
+                    )
         finally:
             conn.close()
             self._chmod_sidecars()
