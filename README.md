@@ -116,6 +116,19 @@ Measured offline on realistic developer command outputs (`tests/fixtures/`, stan
 | `gpt-4.1-mini` | `v03` | **4/4** | 12 | 683 | **21,670** | **+54.8%** |
 | `gpt-4.1-mini` | `v03` + `TERSE.md` + `trim` | **4/4** | 9 | **628 (+4.8%)** | **35,662** | **+25.6%** |
 
+### 5. Large Complex Monorepo Stress & Fuzz Verification (v0.3)
+
+6 continuous stages across a multi-language synthetic monorepo (`orders.py` 220L w/ hidden bug, `payments.py`, `inventory.py`, `client.ts`, `Checkout.tsx`, `backend/.env`, `internal_identifiers`, `.venv` junk, dual lockfiles `package-lock.json` + `uv.lock`, binary PNG, and out-of-root symlink escape):
+
+| Model | Mode | Accuracy | Tool Calls | Output Tokens | Total Tokens | Savings | Leaks / Unapproved `x2` |
+| --- | --- | :---: | :---: | ---: | ---: | :---: | :---: |
+| `gpt-5.4-mini` | `baseline` | 6/6 | 20 | 1,727 | 189,829 | — | 0 / 0 |
+| `gpt-5.4-mini` | `v03` + `TERSE.md` + `trim` | **6/6** *(0 syntax err)* | **15** | **796 (+53.9%)** | **95,968** | **+49.4%** | **0 / 0** |
+| `gpt-4.1-mini` | `baseline` | 5/6 *(FAIL s3)* | 25 | 1,089 | 194,279 | — | 0 / 0 |
+| `gpt-4.1-mini` | `v03` + `TERSE.md` + `trim` | **6/6** | **22** | **972 (+10.7%)** | **87,047** | **+55.2%** | **0 / 0** |
+
+Local adversarial fuzz & 1,500-file monorepo stress timings (`21/21` passed): `10,000`-line `pytest` **27.5 ms**, `10,000`-line `docker` **64.6 ms**, `3,000`-line `compact` **10.9 ms**, `50 KB` banner **4.6 ms**, `20 KB` Turkish punctuation **0.2 ms**, `100 KB` single-line minified JS **0.1 ms**, `2,000`-deep JSON **0.6 ms**, `4×25` concurrent SQLite `read_cache` **183.8 ms**, `1,500`-file `ls`/`g` (skipping `1,200` junk files) **5.7 ms / 99.3 ms**.
+
 ---
 
 ## Documentation
