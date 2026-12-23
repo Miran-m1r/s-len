@@ -1,6 +1,8 @@
 # S-len (Small Language)
 
-**S-len** (Small Language) is a local, zero-API-cost hybrid DSL, macro execution engine, and deterministic privacy layer for AI coding agents (Claude Code, Antigravity, Codex, and any MCP client).
+![S-len Split-Screen Demo](docs/demo.svg)
+
+**S-len** (Small Language) is a local, zero-API-cost hybrid DSL, macro execution engine, and deterministic privacy layer for AI coding agents (Claude Code, Cursor, Antigravity, Codex, and any MCP client) on **macOS, Linux, and Windows**.
 
 It solves two problems at once:
 
@@ -39,8 +41,9 @@ S-len intentionally targets **commands, structured outputs, repeated paths (`@a`
 - **Lockfile / generated-file diff summarization (v0.3):** Collapses `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `Cargo.lock`, `go.sum`, `*.min.js`, `*.map`, and `*.svg` diffs to `lockfile/gen +A/-D [-> slice:<id>]` while preserving every real source-code line.
 - **Rule-based EN/TR fluff trimmer & terse output profile (v0.3):** `s-len trim` (`--lang auto|en|tr`, `--mode in|out|both`) removes harmless politeness/filler wrappers while strictly protecting code blocks, negations, constraints, `file:line`, `@a`, and `$xx` aliases. Optional [`TERSE.md`](TERSE.md) cuts expensive output tokens at generation time; `s-len compact` auto-strips past assistant boilerplate.
 - **Hybrid Claude Code hooks & wheel packaging (v0.4):** `s-len init claude` configures MCP + heuristic `PreToolUse` (blocks direct `.env`/`.pem`/`.ssh`/`printenv` reads) + `PostToolUse` (appends a masked/compressed summary via `additionalContext`; it does not mutate Claude Code's raw `tool_response`). Bundled resources load via `importlib.resources` (`pip wheel` / non-editable installs work outside the repo root).
-- **Linux OS adapter & hardened privacy (v0.4):** `os` macros support both macOS and Linux (`xdg-open`, `wl-paste`/`xclip`/`xsel`, `ss`/`lsof`). `scrub_output` scans plain, URL-encoded, Base64, **hex**, and bounded **Base64-gzip (`H4sI...`)** secret variants. Opt-in `mask_pii = true` anonymizes `/Users/*/` & `/home/*/` → `~/` plus external emails and public IPv4s (exempting loopback/private/documentation ranges). Strict GNU `wc` flag allowlist, generic `MacroSpec.allowed_unmask_sinks` dispatcher enforcement, and allowlisted `net.http` `<<<HEADERS` blocks.
-- **Redacted JSONL audit log:** Every call is logged with `0600` permissions and scrubbed arguments/output.
+- **Linux OS adapter & hardened privacy (v0.4):** `os` macros support macOS, Linux (`xdg-open`, `wl-paste`/`xclip`/`xsel`, `ss`/`lsof`), and Windows (v0.5). `scrub_output` scans plain, URL-encoded, Base64, **hex**, and bounded **Base64-gzip (`H4sI...`)** secret variants. Opt-in `mask_pii = true` anonymizes `/Users/*/`, `/home/*/`, and `C:\Users\*` → `~/` plus external emails and public IPv4s (exempting loopback/private/documentation ranges). Strict GNU `wc` flag allowlist, generic `MacroSpec.allowed_unmask_sinks` dispatcher enforcement, and allowlisted `net.http` `<<<HEADERS` blocks.
+- **Windows adapter, savings dashboard & IDE init (v0.5):** Cross-platform `_compat.py` locking/permission shim (`fcntl` on POSIX, `msvcrt` byte-locking on Windows; no `O_NOFOLLOW`/`O_DIRECTORY`/`fchmod` crashes), native Windows OS macro handlers (`Start-Process` via env var with zero shell injection, `explorer.exe /select,`, `tasklist`, `Get-NetTCPConnection`/`netstat`, `taskkill`, `Get-Clipboard`/`Set-Clipboard`), Windows PowerShell secret-read detection in `PreToolUse`, `s-len init cursor|antigravity|claude`, zero-dependency **`s-len stats`** & loopback-only **`s-len ui`** HTML savings dashboard, split-screen SVG demo (`docs/demo.svg`), MIT license + PyPI metadata, and 3-OS GitHub Actions CI (`ubuntu`, `macos`, `windows`).
+- **Redacted JSONL audit log:** Every call is logged with `0600` permissions (NTFS ACLs on Windows) and scrubbed arguments/output.
 
 ---
 
@@ -133,15 +136,16 @@ Local adversarial fuzz & 1,500-file monorepo stress timings (`21/21` passed): `1
 
 ---
 
-## Documentation
+## Quick Links
 
-- **[HOW_TO_USE.md](HOW_TO_USE.md)** — Installation, CLI usage, MCP configuration (Claude Code, Antigravity, Codex), configuration file reference, S-len cheat sheet, and troubleshooting.
-- **[SKILL.md](SKILL.md)** — The thin AI-facing grammar prompt loaded by agents.
+- **[HOW_TO_USE.md](HOW_TO_USE.md)** — Installation (macOS/Linux/Windows), CLI usage, `s-len stats`/`ui`, MCP & hook setup (Claude Code, Cursor, Antigravity), config reference, and cheat sheet.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Full architecture breakdown.
+- **[SKILL.md](SKILL.md)** — Thin AI-facing grammar prompt loaded by agents.
 - **[spec/macros.toml](spec/macros.toml)** — Declarative macro registry.
 - **[spec/tokens.json](spec/tokens.json)** — Locked cross-tokenizer opcode scores and alias scheme.
 - **[spec/config.example.toml](spec/config.example.toml)** — Example user configuration.
 
-> **Package note:** In v0.1, the project, language, repo, and CLI are named `s-len` (`S-len`). The underlying Python import package remains `tokdsl` (and `tokdsl` CLI alias is kept) for backwards compatibility.
+> **Package note:** The project, language, repo, and CLI are named `s-len` (`S-len`). The underlying Python import package remains `tokdsl` (and `tokdsl` CLI alias is kept) for backwards compatibility.
 
 ---
 
@@ -149,18 +153,18 @@ Local adversarial fuzz & 1,500-file monorepo stress timings (`21/21` passed): `1
 
 ```text
 SKILL.md                Thin AI grammar prompt (<=400 tokens)
-spec/tokens.json        Cross-tokenizer opcode & alias matrix
-spec/macros.toml        Declarative argv macro definitions
-spec/config.example.toml Example user config
-src/tokdsl/             Core runtime (engine, parser, vault, masker, macros, compressors, audit, mcp_server, cli, benchmark)
-tests/                  150 unit, integration, safety, and benchmark-gate tests
+spec/                   Cross-tokenizer matrix, macro registry, example config
+src/tokdsl/             Core runtime (_compat, engine, parser, vault, masker, macros, hooks, stats, compressors, audit, mcp_server, cli, benchmark)
+src/tokdsl/data/        Packaged runtime resources (loaded via importlib.resources)
+scripts/demo_split.py   Generates docs/demo.svg from real benchmark/masking output
+.github/workflows/      3-OS CI (ubuntu-latest, macos-latest, windows-latest)
+tests/                  Unit, integration, safety, packaging, Windows, stats, and benchmark-gate tests
 ```
 
 ---
 
-## Roadmap (v0.5+)
+## Next Steps (v0.6+)
 
-- **Local savings dashboard (`s-len stats` / `s-len ui`):** Zero-dependency HTML report rendered from `audit.jsonl`.
-- **README split-screen terminal demo:** 20-second recording showcasing real token savings and zero leaks.
-- **PyPI release (`uvx s-len mcp`):** Automated wheel publishing.
-- **Windows adapter & Cursor/Antigravity hook adapters.**
+- Publish `s-len` wheel to PyPI (`pip install s-len` / `uvx s-len mcp`).
+- Add optional `PostToolUse` replacement if upstream IDE hook schemas introduce output rewriting.
+- Expand Windows live integration coverage on native runners via GitHub Actions.

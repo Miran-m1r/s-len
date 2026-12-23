@@ -1,4 +1,4 @@
-"""Hybrid Claude Code PreToolUse / PostToolUse hook handlers and settings generator."""
+"""Hybrid Claude Code / Cursor / Antigravity hook handlers and settings generators."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -24,16 +26,25 @@ _BASH_SECRET_CMD_RE = re.compile(
     rf"(?:^|[;&|\n`]\s*|\$\(\s*){_CMD_OPT_BIN_RE}(?:"
     r"printenv\b|"
     r"env(?:\s+-[A-Za-z0-9]+)*\s*(?:$|[|;&>\n`)])|"
-    r"(?:source|\.)\s+[^\n;|&`)]*\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[\s/'\"`);|&`])|"
-    r"(?:cat|head|tail|less|more|sed|awk|grep|rg|bat|strings|base64|xxd|od|cp|mv|scp|curl)\b[^\n;|&`)]*(?:"
-    r"(?:^|[\s/'\"=])\.env(?:rc|\.[A-Za-z0-9_-]+)?(?=$|[\s/'\"`);|&`])|"
-    r"\.(?:pem|key|p12|pfx)(?=$|[\s/'\"`);|&`])|"
-    r"(?:~/|^|[\s/'\"=])\.ssh/|id_rsa|id_ed25519|\.aws/credentials|\.netrc))",
+    r"(?:gci|get-childitem)\s+env:?|"
+    r"(?:source|\.)\s+[^\n;|&`)]*\.env(?:\.[A-Za-z0-9_-]+)?(?=$|[\s/'\"\\`);|&`])|"
+    r"(?:cat|head|tail|less|more|sed|awk|grep|rg|bat|strings|base64|xxd|od|cp|mv|scp|curl|"
+    r"type|get-content|gc|select-string|sls|findstr)\b[^\n;|&`)]*(?:"
+    r"(?:^|[\s/'\"\\=])\.env(?:rc|\.[A-Za-z0-9_-]+)?(?=$|[\s/'\"\\`);|&`])|"
+    r"\.(?:pem|key|p12|pfx)(?=$|[\s/'\"\\`);|&`])|"
+    r"(?:~/|^|[\s/'\"\\=])\.ssh[/\\]|id_rsa|id_ed25519|\.aws[/\\]credentials|\.netrc))",
     re.IGNORECASE,
 )
 _ENV_REF_IN_CMD_RE = re.compile(
-    r"(?:^|[\s/'\"=])(\.env(?:\.[A-Za-z0-9_-]+)?)(?=$|[\s/'\"`);|&`])", re.IGNORECASE
+    r"(?:^|[\s/'\"\\=])(\.env(?:\.[A-Za-z0-9_-]+)?)(?=$|[\s/'\"\\`);|&`])", re.IGNORECASE
 )
+
+
+def _format_hook_cmd(command: str, subcmd: str, root_str: str, *, platform: str = sys.platform) -> str:
+    argv = [command, "hook", subcmd, "--root", root_str]
+    if platform == "win32":
+        return subprocess.list2cmdline(argv)
+    return " ".join(shlex.quote(part) for part in argv)
 
 
 def _is_secret_path(raw_path: str) -> str | None:
@@ -83,7 +94,7 @@ def evaluate_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any] | None:
                 if hit is not None:
                     reason = hit
                     break
-    elif tool_name in ("Bash", "bash", "run_command"):
+    elif tool_name in ("Bash", "bash", "run_command", "Shell"):
         cmd = tool_input.get("command") or tool_input.get("CommandLine") or ""
         if isinstance(cmd, str) and _BASH_SECRET_CMD_RE.search(cmd):
             # Allow inspecting harmless .env.example / .env.sample / .env.template files.
@@ -165,6 +176,7 @@ def build_claude_settings(
     *,
     root: Path,
     command: str = "s-len",
+    platform: str = sys.platform,
 ) -> dict[str, Any]:
     """Idempotently merge S-len MCP server and hybrid hooks into Claude Code settings.json."""
     merged: dict[str, Any] = json.loads(json.dumps(existing or {}))
@@ -191,7 +203,7 @@ def build_claude_settings(
         if not isinstance(entries, list):
             entries = []
             hooks[event] = entries
-        hook_cmd = f"{shlex.quote(command)} hook {subcmd} --root {shlex.quote(root_str)}"
+        hook_cmd = _format_hook_cmd(command, subcmd, root_str, platform=platform)
         already = any(
             isinstance(entry, dict)
             and any(
@@ -207,4 +219,71 @@ def build_claude_settings(
                     "hooks": [{"type": "command", "command": hook_cmd}],
                 }
             )
+    return merged
+
+
+def build_cursor_mcp_config(
+    existing: dict[str, Any],
+    *,
+    root: Path,
+    command: str = "s-len",
+) -> dict[str, Any]:
+    """Idempotently merge S-len stdio MCP server into Cursor .cursor/mcp.json."""
+    merged: dict[str, Any] = json.loads(json.dumps(existing or {}))
+    root_str = str(Path(root).expanduser().resolve())
+    mcp = merged.get("mcpServers")
+    if not isinstance(mcp, dict):
+        mcp = {}
+        merged["mcpServers"] = mcp
+    mcp["s-len"] = {
+        "command": command,
+        "args": ["mcp", "--root", root_str],
+    }
+    return merged
+
+
+def build_cursor_hooks_config(
+    existing: dict[str, Any],
+    *,
+    root: Path,
+    command: str = "s-len",
+    platform: str = sys.platform,
+) -> dict[str, Any]:
+    """Idempotently merge S-len heuristic secret-read hooks into Cursor .cursor/hooks.json."""
+    merged: dict[str, Any] = json.loads(json.dumps(existing or {}))
+    root_str = str(Path(root).expanduser().resolve())
+    if "version" not in merged:
+        merged["version"] = 1
+    hooks = merged.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+        merged["hooks"] = hooks
+    pre_cmd = _format_hook_cmd(command, "pre", root_str, platform=platform)
+    for event in ("beforeShellExecution", "beforeReadFile"):
+        entries = hooks.get(event)
+        if not isinstance(entries, list):
+            entries = []
+            hooks[event] = entries
+        if not any(isinstance(e, dict) and str(e.get("command", "")) == pre_cmd for e in entries):
+            entries.append({"command": pre_cmd})
+    return merged
+
+
+def build_antigravity_mcp_config(
+    existing: dict[str, Any],
+    *,
+    root: Path,
+    command: str = "s-len",
+) -> dict[str, Any]:
+    """Idempotently merge S-len stdio MCP server into Antigravity MCP config JSON."""
+    merged: dict[str, Any] = json.loads(json.dumps(existing or {}))
+    root_str = str(Path(root).expanduser().resolve())
+    mcp = merged.get("mcpServers")
+    if not isinstance(mcp, dict):
+        mcp = {}
+        merged["mcpServers"] = mcp
+    mcp["s-len"] = {
+        "command": command,
+        "args": ["mcp", "--root", root_str],
+    }
     return merged

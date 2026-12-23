@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import json
 import os
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
+
+from tokdsl._compat import (
+    IS_WINDOWS,
+    O_DIRECTORY,
+    O_NOFOLLOW,
+    chmod_safe,
+    fchmod_safe,
+    is_symlink_loop_error,
+    lock_file,
+    unlock_file,
+)
 
 
 def _ensure_private_dir(directory: Path, label: str, *, chmod_existing: bool = False) -> None:
@@ -27,19 +36,19 @@ def _ensure_private_dir(directory: Path, label: str, *, chmod_existing: bool = F
         cur = nxt
     for target in reversed(missing):
         target.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(target, 0o700)
-    if chmod_existing:
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        chmod_safe(target, 0o700)
+    if chmod_existing and not IS_WINDOWS:
+        dir_flags = os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW
         try:
             fd = os.open(directory, dir_flags)
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if is_symlink_loop_error(exc):
                 raise PermissionError(
                     f"{label} directory must not be a symlink: {directory}"
                 ) from exc
             raise
         try:
-            os.fchmod(fd, 0o700)
+            fchmod_safe(fd, 0o700)
         finally:
             os.close(fd)
 
@@ -83,11 +92,11 @@ class AuditLogger:
         }
         line = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | O_NOFOLLOW
         try:
             fd = os.open(self.audit_path, flags, 0o600)
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if is_symlink_loop_error(exc):
                 raise PermissionError(f"Audit log must not be a symlink: {self.audit_path}") from exc
             raise
         acquired = False
@@ -95,8 +104,8 @@ class AuditLogger:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise PermissionError(f"Audit log must be a regular file: {self.audit_path}")
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fchmod_safe(fd, 0o600)
+            lock_file(fd, exclusive=True, blocking=True)
             acquired = True
             view = memoryview(line)
             written = 0
@@ -108,6 +117,6 @@ class AuditLogger:
         finally:
             try:
                 if acquired:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    unlock_file(fd)
             finally:
                 os.close(fd)

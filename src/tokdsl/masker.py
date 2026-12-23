@@ -268,7 +268,10 @@ def _encoded_variants(value: str) -> tuple[str, ...]:
 
 _MAX_GZIP_DECOMPRESS_BYTES = 65536
 _B64_GZIP_RE = re.compile(r"(?<![A-Za-z0-9+/])H4sI[A-Za-z0-9+/=_-]{16,}")
-_HOME_DIR_RE = re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)")
+_HOME_DIR_RE = re.compile(
+    r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|[A-Za-z]:[\\/]Users[\\/][A-Za-z0-9._-]+([\\/]))",
+    re.IGNORECASE,
+)
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+$:-])[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b(?!:)")
 _IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _SAFE_EMAIL_DOMAINS = frozenset({"example.com", "example.org", "example.net", "test.local", "localhost"})
@@ -572,7 +575,7 @@ class Masker:
         return result
 
     def _mask_pii(self, text: str, *, origin_path: str | None) -> str:
-        out = _HOME_DIR_RE.sub("~/", text)
+        out = _HOME_DIR_RE.sub(lambda m: "~" + (m.group(1) or "/"), text)
         prefix = self._vault.alias_prefix
 
         def _mask_email(match: re.Match[str]) -> str:

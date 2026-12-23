@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import errno
-import fcntl
 import os
 import re
 import sqlite3
@@ -12,6 +10,15 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+
+from tokdsl._compat import (
+    O_NOFOLLOW,
+    chmod_safe,
+    fchmod_safe,
+    is_symlink_loop_error,
+    lock_file,
+    unlock_file,
+)
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _LOCK_MAX_RETRIES = 16
@@ -34,13 +41,13 @@ def _index_to_slice_id(index: int) -> str:
 
 def _ensure_private_file(path: Path, label: str) -> None:
     try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | O_NOFOLLOW, 0o600)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if is_symlink_loop_error(exc):
             raise ValueError(f"{label} must not be a symlink: {path}") from exc
         raise
     try:
-        os.fchmod(fd, 0o600)
+        fchmod_safe(fd, 0o600)
     finally:
         os.close(fd)
 
@@ -114,7 +121,7 @@ def prune_expired_sessions(
         stem = entry.name.removesuffix(".sqlite")
         lock_path = resolved_dir / f"{stem}.lock"
         try:
-            fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+            fd = os.open(lock_path, os.O_RDWR | O_NOFOLLOW)
         except FileNotFoundError:
             if _unlink_session_files(entry, None):
                 removed += 1
@@ -126,7 +133,7 @@ def prune_expired_sessions(
         acquired = False
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_file(fd, exclusive=True, blocking=False)
                 acquired = True
             except BlockingIOError:
                 continue
@@ -152,7 +159,7 @@ def prune_expired_sessions(
         finally:
             try:
                 if acquired:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    unlock_file(fd)
             except OSError:
                 pass
             os.close(fd)
@@ -172,7 +179,7 @@ class SessionStore:
         if raw_dir.is_symlink():
             raise ValueError(f"session_dir must not be a symlink: {raw_dir}")
         raw_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(raw_dir, 0o700)
+        chmod_safe(raw_dir, 0o700)
 
         self.session_dir = raw_dir.resolve()
         self.session_id = session_id
@@ -193,15 +200,15 @@ class SessionStore:
         fd: int | None = None
         for _ in range(_LOCK_MAX_RETRIES):
             try:
-                candidate = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                candidate = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | O_NOFOLLOW, 0o600)
             except OSError as exc:
-                if exc.errno == errno.ELOOP:
+                if is_symlink_loop_error(exc):
                     raise ValueError(f"session lock file must not be a symlink: {self.lock_path}") from exc
                 raise
             acquired = False
             try:
-                os.fchmod(candidate, 0o600)
-                fcntl.flock(candidate, fcntl.LOCK_EX)
+                fchmod_safe(candidate, 0o600)
+                lock_file(candidate, exclusive=True, blocking=True)
                 acquired = True
                 try:
                     st = os.lstat(self.lock_path)
@@ -218,7 +225,7 @@ class SessionStore:
                 if fd is None:
                     try:
                         if acquired:
-                            fcntl.flock(candidate, fcntl.LOCK_UN)
+                            unlock_file(candidate)
                     finally:
                         os.close(candidate)
         if fd is None:
@@ -227,7 +234,7 @@ class SessionStore:
             yield
         finally:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                unlock_file(fd)
             finally:
                 os.close(fd)
 
@@ -236,7 +243,7 @@ class SessionStore:
             sidecar = Path(f"{self.db_path}{suffix}")
             try:
                 if not sidecar.is_symlink():
-                    os.chmod(sidecar, 0o600)
+                    chmod_safe(sidecar, 0o600)
             except FileNotFoundError:
                 continue
 

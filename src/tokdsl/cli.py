@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
-import errno
 import importlib
 import os
 import re
@@ -13,12 +12,19 @@ import stat
 import sys
 from pathlib import Path
 
+from tokdsl._compat import (
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    fchmod_safe,
+    is_symlink_loop_error,
+)
 from tokdsl.config import Config, load_config
 from tokdsl.engine import Engine
 from tokdsl.mcp_server import serve_stdio
 from tokdsl.session import SessionStore
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_CLI_VERSION = "0.5.0"
 
 
 def _use_keychain() -> bool:
@@ -169,7 +175,8 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
+        print(f"s-len hook: invalid JSON payload ignored ({exc})", file=sys.stderr)
         return 0
     if args.phase == "pre":
         reply = evaluate_pre_tool_use(payload)
@@ -182,53 +189,138 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_init(args: argparse.Namespace) -> int:
+def _load_json_object_safe(path: Path, label: str) -> dict:
     import json
 
-    from tokdsl.hooks import build_claude_settings
-
-    if args.target != "claude":
-        print(f"unsupported init target: {args.target}", file=sys.stderr)
-        return 2
-    root = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
-    settings_path = (
-        Path.home() / ".claude" / "settings.json"
-        if args.global_scope
-        else root / ".claude" / "settings.json"
-    )
-    existing: dict = {}
-    if settings_path.parent.is_symlink():
-        raise PermissionError(f"Claude settings dir must not be a symlink: {settings_path.parent}")
-    if settings_path.is_symlink():
-        raise PermissionError(f"Claude settings file must not be a symlink: {settings_path}")
-    if settings_path.exists():
-        try:
-            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON in {settings_path}: {exc}") from exc
-        if not isinstance(loaded, dict):
-            raise ValueError(f"Expected JSON object in {settings_path}")
-        existing = loaded
-    merged = build_claude_settings(existing, root=root, command=args.command)
-    rendered = json.dumps(merged, indent=2) + "\n"
-    if args.dry_run:
-        sys.stdout.write(rendered)
-        sys.stdout.flush()
-        return 0
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(settings_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    if path.parent.is_symlink():
+        raise PermissionError(f"{label} dir must not be a symlink: {path.parent}")
+    if path.is_symlink():
+        raise PermissionError(f"{label} file must not be a symlink: {path}")
+    if not path.exists():
+        return {}
     try:
-        os.fchmod(fd, 0o600)
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return loaded
+
+
+def _write_text_atomic_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | O_NOFOLLOW, 0o600)
+    try:
+        fchmod_safe(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(rendered)
+            fh.write(text)
     except Exception:
         try:
             os.close(fd)
         except OSError:
             pass
         raise
-    print(f"ok init claude -> {settings_path}")
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    import json
+
+    from tokdsl.hooks import (
+        build_antigravity_mcp_config,
+        build_claude_settings,
+        build_cursor_hooks_config,
+        build_cursor_mcp_config,
+    )
+
+    root = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
+    targets: list[tuple[Path, str, str]] = []
+
+    if args.target == "claude":
+        settings_path = (
+            Path.home() / ".claude" / "settings.json"
+            if args.global_scope
+            else root / ".claude" / "settings.json"
+        )
+        existing = _load_json_object_safe(settings_path, "Claude settings")
+        merged = build_claude_settings(existing, root=root, command=args.command)
+        targets.append((settings_path, json.dumps(merged, indent=2) + "\n", "claude"))
+    elif args.target == "cursor":
+        base_dir = Path.home() / ".cursor" if args.global_scope else root / ".cursor"
+        mcp_path = base_dir / "mcp.json"
+        hooks_path = base_dir / "hooks.json"
+        mcp_merged = build_cursor_mcp_config(
+            _load_json_object_safe(mcp_path, "Cursor MCP"), root=root, command=args.command
+        )
+        hooks_merged = build_cursor_hooks_config(
+            _load_json_object_safe(hooks_path, "Cursor hooks"), root=root, command=args.command
+        )
+        targets.append((mcp_path, json.dumps(mcp_merged, indent=2) + "\n", "cursor mcp"))
+        targets.append((hooks_path, json.dumps(hooks_merged, indent=2) + "\n", "cursor hooks"))
+    elif args.target == "antigravity":
+        mcp_path = (
+            Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+            if args.global_scope
+            else root / ".antigravity" / "mcp.json"
+        )
+        merged = build_antigravity_mcp_config(
+            _load_json_object_safe(mcp_path, "Antigravity MCP"), root=root, command=args.command
+        )
+        targets.append((mcp_path, json.dumps(merged, indent=2) + "\n", "antigravity"))
+    else:
+        print(f"unsupported init target: {args.target}", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        if len(targets) == 1:
+            sys.stdout.write(targets[0][1])
+        else:
+            bundle = {str(path): json.loads(content) for path, content, _ in targets}
+            sys.stdout.write(json.dumps(bundle, indent=2) + "\n")
+        sys.stdout.flush()
+        return 0
+
+    for path, content, label in targets:
+        _write_text_atomic_private(path, content)
+        print(f"ok init {label} -> {path}")
     return 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    import json
+
+    from tokdsl.stats import compute_stats, format_stats_text, load_audit_records
+
+    cfg = _load_cfg(args)
+    records = load_audit_records(cfg.audit_path, since_days=args.since)
+    summary = compute_stats(records, rate_per_million=args.rate)
+    if args.json:
+        sys.stdout.write(json.dumps(summary, indent=2) + "\n")
+    else:
+        sys.stdout.write(format_stats_text(summary) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from tokdsl.stats import (
+        compute_stats,
+        load_audit_records,
+        render_dashboard_html,
+        serve_dashboard,
+    )
+
+    cfg = _load_cfg(args)
+    records = load_audit_records(cfg.audit_path, since_days=args.since)
+    summary = compute_stats(records, rate_per_million=args.rate)
+    html_body = render_dashboard_html(summary)
+    if args.output:
+        out_path = Path(args.output).expanduser()
+        if out_path.is_symlink():
+            raise PermissionError(f"Output path must not be a symlink: {out_path}")
+        _write_text_atomic_private(out_path, html_body)
+        print(f"ok ui -> {out_path}")
+        return 0
+    return serve_dashboard(html_body, port=args.port, open_browser=not args.no_open)
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
@@ -243,10 +335,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     try:
         fd = os.open(
             cfg.audit_path,
-            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0),
+            os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK,
         )
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if is_symlink_loop_error(exc):
             raise PermissionError(f"Audit log must not be a symlink: {cfg.audit_path}") from exc
         raise
     with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
@@ -298,7 +390,8 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="tokdsl", description="tokdsl CLI")
+    parser = argparse.ArgumentParser(prog="s-len", description="S-len (Small Language) CLI")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {_CLI_VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_mcp = sub.add_parser("mcp", help="Run stdio MCP server")
@@ -342,12 +435,28 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hook.set_defaults(func=_cmd_hook)
 
     p_init = sub.add_parser("init", help="Generate IDE MCP + hybrid hook configuration")
-    p_init.add_argument("target", choices=("claude",))
+    p_init.add_argument("target", choices=("claude", "cursor", "antigravity"))
     p_init.add_argument("--root", default=None, metavar="PATH")
     p_init.add_argument("--global", dest="global_scope", action="store_true")
     p_init.add_argument("--command", default="s-len", metavar="CMD")
     p_init.add_argument("--dry-run", action="store_true")
     p_init.set_defaults(func=_cmd_init)
+
+    p_stats = sub.add_parser("stats", help="Summarize token savings from audit.jsonl")
+    p_stats.add_argument("--since", type=int, default=None, metavar="DAYS")
+    p_stats.add_argument("--rate", type=float, default=3.0, metavar="USD_PER_1M")
+    p_stats.add_argument("--json", action="store_true", help="Emit JSON summary")
+    _add_config_args(p_stats)
+    p_stats.set_defaults(func=_cmd_stats)
+
+    p_ui = sub.add_parser("ui", help="Serve or export local HTML token-savings dashboard")
+    p_ui.add_argument("--since", type=int, default=None, metavar="DAYS")
+    p_ui.add_argument("--rate", type=float, default=3.0, metavar="USD_PER_1M")
+    p_ui.add_argument("--port", type=int, default=0, metavar="PORT")
+    p_ui.add_argument("--output", default=None, metavar="PATH", help="Write static HTML instead of serving")
+    p_ui.add_argument("--no-open", action="store_true", help="Do not launch browser automatically")
+    _add_config_args(p_ui)
+    p_ui.set_defaults(func=_cmd_ui)
 
     p_mask = sub.add_parser("mask", help="Mask secrets read from stdin")
     p_mask.add_argument("--source", default=None, metavar="PATH")

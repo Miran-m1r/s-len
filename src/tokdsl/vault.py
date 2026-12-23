@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import errno
-import fcntl
 import hashlib
 import hmac
 import json
@@ -18,6 +16,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
+
+from tokdsl._compat import (
+    O_NOFOLLOW,
+    check_mode_strict_safe,
+    chmod_safe,
+    fchmod_safe,
+    is_symlink_loop_error,
+    lock_file,
+    unlock_file,
+)
 
 import keyring
 import keyring.errors
@@ -68,10 +76,7 @@ class AliasRecord:
 
 
 def _check_mode_strict(mode: int, path: Path, label: str) -> None:
-    if (mode & 0o077) != 0 or mode > 0o600:
-        raise PermissionError(
-            f"{label} permissions are too permissive ({oct(mode)}); expected <= 0o600: {path}"
-        )
+    check_mode_strict_safe(mode, path, label)
 
 
 def _ensure_private_parent(parent: Path, label: str) -> None:
@@ -89,16 +94,16 @@ def _ensure_private_parent(parent: Path, label: str) -> None:
         cur = nxt
     for directory in reversed(missing):
         directory.mkdir(mode=0o700, exist_ok=True)
-        os.chmod(directory, 0o700)
+        chmod_safe(directory, 0o700)
 
 
 def _read_existing_key_file(key_file: Path) -> bytes | None:
     try:
-        fd = os.open(key_file, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(key_file, os.O_RDONLY | O_NOFOLLOW)
     except FileNotFoundError:
         return None
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if is_symlink_loop_error(exc):
             raise PermissionError(f"Key file must not be a symlink: {key_file}") from exc
         raise
     try:
@@ -130,15 +135,15 @@ def _lock_key_file(resolved_path: Path) -> Iterator[None]:
     fd: int | None = None
     for _ in range(_OPEN_MAX_RETRIES):
         try:
-            candidate = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            candidate = os.open(lock_path, os.O_CREAT | os.O_RDWR | O_NOFOLLOW, 0o600)
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if is_symlink_loop_error(exc):
                 raise PermissionError(f"Key lock file must not be a symlink: {lock_path}") from exc
             raise
         acquired = False
         try:
-            os.fchmod(candidate, 0o600)
-            fcntl.flock(candidate, fcntl.LOCK_EX)
+            fchmod_safe(candidate, 0o600)
+            lock_file(candidate, exclusive=True, blocking=True)
             acquired = True
             try:
                 st = os.lstat(lock_path)
@@ -155,7 +160,7 @@ def _lock_key_file(resolved_path: Path) -> Iterator[None]:
             if fd is None:
                 try:
                     if acquired:
-                        fcntl.flock(candidate, fcntl.LOCK_UN)
+                        unlock_file(candidate)
                 finally:
                     os.close(candidate)
     if fd is None:
@@ -164,7 +169,7 @@ def _lock_key_file(resolved_path: Path) -> Iterator[None]:
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock_file(fd)
         finally:
             os.close(fd)
 
@@ -192,20 +197,20 @@ def _write_key_file_atomic(resolved_path: Path, candidate: bytes) -> bytes | Non
             try:
                 fd = os.open(
                     attempt,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
                     0o600,
                 )
             except FileExistsError:
                 continue
             except OSError as exc:
-                if exc.errno == errno.ELOOP:
+                if is_symlink_loop_error(exc):
                     raise PermissionError(
                         f"Key temp file must not be a symlink: {attempt}"
                     ) from exc
                 raise
             tmp_path = attempt
             try:
-                os.fchmod(fd, 0o600)
+                fchmod_safe(fd, 0o600)
                 view = memoryview(candidate)
                 written = 0
                 while written < len(view):
@@ -310,27 +315,27 @@ def load_or_create_master_key(
 def _ensure_private_vault_file(path: Path) -> None:
     for _ in range(_OPEN_MAX_RETRIES):
         try:
-            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+            fd = os.open(path, os.O_RDWR | O_NOFOLLOW)
         except FileNotFoundError:
             try:
                 fd = os.open(
                     path,
-                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
                     0o600,
                 )
             except FileExistsError:
                 continue
             except OSError as exc:
-                if exc.errno == errno.ELOOP:
+                if is_symlink_loop_error(exc):
                     raise PermissionError(f"Vault path must not be a symlink: {path}") from exc
                 raise
             try:
-                os.fchmod(fd, 0o600)
+                fchmod_safe(fd, 0o600)
             finally:
                 os.close(fd)
             return
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
+            if is_symlink_loop_error(exc):
                 raise PermissionError(f"Vault path must not be a symlink: {path}") from exc
             raise
         try:

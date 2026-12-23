@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 416" width="920" height="416">
+  <style>
+    .title { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .badge { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    .mono { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; opacity: 0; }
+  </style>
+  <rect width="920" height="416" rx="16" fill="#0d1117"/>
+  <rect x="1" y="1" width="918" height="414" rx="15" fill="none" stroke="#30363d"/>
+  <!-- header -->
+  <circle cx="24" cy="24" r="6" fill="#ff5f56"/>
+  <circle cx="44" cy="24" r="6" fill="#ffbd2e"/>
+  <circle cx="64" cy="24" r="6" fill="#27c93f"/>
+  <text x="460" y="28" text-anchor="middle" fill="#c9d1d9" class="title">S-len Split Demo — Same Task, 82.4% Fewer Tokens, Zero Secret Leaks</text>
+  <line x1="0" y1="46" x2="920" y2="46" stroke="#21262d"/>
+  <line x1="460" y1="46" x2="460" y2="366" stroke="#21262d"/>
+  <!-- left pane header -->
+  <text x="24" y="74" fill="#ff6961" class="badge">STANDARD BASH / READ_FILE  (UNMASKED)</text>
+  <text x="24" y="102" fill="#7cc4ff" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.0s" dur="0.25s" fill="freeze"/>$ cat .env</text>
+<text x="24" y="124" fill="#e5e5ea" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.15s" dur="0.25s" fill="freeze"/>PORT=3000</text>
+<text x="24" y="146" fill="#ff6961" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.3s" dur="0.25s" fill="freeze"/>OPENAI_API_KEY=sk-proj-DEMOKEYFAKE1234567890...</text>
+<text x="24" y="168" fill="#ff6961" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.45s" dur="0.25s" fill="freeze"/>DATABASE_URL=postgres://admin:S3cr3tPass!@...</text>
+<text x="24" y="190" fill="#e5e5ea" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.6s" dur="0.25s" fill="freeze"/></text>
+<text x="24" y="212" fill="#7cc4ff" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.75s" dur="0.25s" fill="freeze"/>$ pytest -q</text>
+<text x="24" y="234" fill="#8e8e93" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.9s" dur="0.25s" fill="freeze"/>==== test session starts ====</text>
+<text x="24" y="256" fill="#8e8e93" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.05s" dur="0.25s" fill="freeze"/>platform darwin -- Python 3.12.4, pytest-7.4.4</text>
+<text x="24" y="278" fill="#8e8e93" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.2s" dur="0.25s" fill="freeze"/>collected 42 items</text>
+<text x="24" y="300" fill="#e5e5ea" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.35s" dur="0.25s" fill="freeze"/>....F..........F.........................</text>
+<text x="24" y="322" fill="#ff6961" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.5s" dur="0.25s" fill="freeze"/>____ ERROR collecting ... (120+ lines) ____</text>
+<text x="24" y="344" fill="#ff6961" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.65s" dur="0.25s" fill="freeze"/>Total sent to cloud LLM: 1,534 tokens + 2 leaks</text>
+  <!-- right pane header -->
+  <text x="484" y="74" fill="#32d74b" class="badge">S-LEN MCP PROXY  (MASKED + COMPRESSED)</text>
+  <text x="484" y="102" fill="#7cc4ff" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.0s" dur="0.25s" fill="freeze"/>x(&#x27;r .env&#x27;)</text>
+<text x="484" y="124" fill="#e5e5ea" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.15s" dur="0.25s" fill="freeze"/>PORT=3000</text>
+<text x="484" y="146" fill="#32d74b" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.3s" dur="0.25s" fill="freeze"/>OPENAI_API_KEY=$lt</text>
+<text x="484" y="168" fill="#32d74b" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.45s" dur="0.25s" fill="freeze"/>DATABASE_URL=$jh</text>
+<text x="484" y="190" fill="#e5e5ea" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.6s" dur="0.25s" fill="freeze"/></text>
+<text x="484" y="212" fill="#7cc4ff" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.75s" dur="0.25s" fill="freeze"/>x(&#x27;t tests/&#x27;)</text>
+<text x="484" y="234" fill="#32d74b" class="mono"><animate attributeName="opacity" from="0" to="1" begin="0.9s" dur="0.25s" fill="freeze"/>test session starts</text>
+<text x="484" y="256" fill="#8e8e93" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.05s" dur="0.25s" fill="freeze"/>tests/test_auth.py::test_clock_skew_expiry FAI...</text>
+<text x="484" y="278" fill="#8e8e93" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.2s" dur="0.25s" fill="freeze"/>tests/test_orders.py::test_refund_idempotency ...</text>
+<text x="484" y="300" fill="#8e8e93" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.35s" dur="0.25s" fill="freeze"/>FAILURES</text>
+<text x="484" y="322" fill="#8e8e93" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.5s" dur="0.25s" fill="freeze"/>test_clock_skew_expiry</text>
+<text x="484" y="344" fill="#32d74b" class="mono"><animate attributeName="opacity" from="0" to="1" begin="1.65s" dur="0.25s" fill="freeze"/>Sent to cloud LLM: 270 tokens (-82.4%) · 0 leaks</text>
+  <!-- footer bar -->
+  <rect x="24" y="370" width="872" height="28" rx="8" fill="#161b22" stroke="#30363d"/>
+  <text x="460" y="388" text-anchor="middle" fill="#8b949e" class="badge">Measured offline with o200k_base on tests/fixtures/pytest_output.txt · 1,534 → 270 tokens (-82.4%) · deterministic $xx vault masking</text>
+</svg>

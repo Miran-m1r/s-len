@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import errno
 import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from tokdsl._compat import O_NOFOLLOW, is_symlink_loop_error
 
 DEFAULT_SAFE_RAW_CMDS: tuple[str, ...] = ("echo", "pwd", "which", "uname", "date", "wc")
 DEFAULT_SESSION_TTL_SECONDS = 86400
@@ -60,9 +61,9 @@ def _check_not_symlink(path: Path, label: str) -> None:
 
 def _read_toml_no_symlink(path: Path) -> dict[str, Any]:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | O_NOFOLLOW)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if is_symlink_loop_error(exc):
             raise ValueError(f"config_path must not be a symlink: {path}") from exc
         raise
     with os.fdopen(fd, "rb") as fh:

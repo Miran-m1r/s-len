@@ -9,7 +9,7 @@ This guide covers installing **S-len**, running it from the CLI, connecting it a
 ## 1. Requirements
 
 - **Python** `>= 3.12`
-- **OS:** macOS (v0.1 includes the macOS adapter for `app`, `url`, `cb`, `clips`, `rv`, `ps`, `port`, `kill`; core `fs`, `git`, `gh`, `dev`, `net`, and `raw` macros run anywhere POSIX-compatible)
+- **OS:** macOS, Linux, and Windows (`app`, `url`, `rv`, `ps`, `port`, `kill`, `cb`, `clips` ship native macOS, Linux, and Windows adapters; on Windows, file locking uses `msvcrt` and permissions rely on NTFS ACLs instead of POSIX `0600` mode bits)
 - **Dependencies:** `cryptography>=42`, `keyring`, `tiktoken` (installed automatically)
 - **Optional (benchmarking Claude approximations):** `ctok`
 
@@ -111,10 +111,14 @@ Mask sensitive text from stdin without executing a macro:
 s-len mask --root /path/to/your-repo --source .env < .env
 ```
 
-Inspect the redacted audit log:
+Inspect the redacted audit log, aggregate token savings, or open the zero-dependency local HTML dashboard (bound strictly to `127.0.0.1`):
 
 ```bash
 s-len audit --tail 20
+s-len stats --since 30
+s-len stats --json
+s-len ui                                  # serves locally on 127.0.0.1 and opens browser
+s-len ui --output savings.html --no-open  # exports static offline HTML
 ```
 
 Run the offline benchmark gate:
@@ -155,16 +159,34 @@ Example MCP config JSON (works with Claude Code, Antigravity, Codex, and other s
 }
 ```
 
-### Hybrid Claude Code Hook Setup (v0.4)
+### Hybrid IDE Setup: Claude Code, Cursor & Antigravity (v0.4–v0.5)
 
-Protect against accidental direct reads of `.env` / `.pem` / `~/.ssh` / `printenv` (heuristic defense-in-depth via `PreToolUse`) and append masked/compressed summaries for noisy `Bash` output via `PostToolUse` `additionalContext` *(note: Claude Code's `PostToolUse` does not mutate the raw `tool_response`)*:
+Protect against accidental direct reads of `.env` / `.pem` / `~/.ssh` / `printenv` / PowerShell `Get-Content .env` (heuristic defense-in-depth via `PreToolUse`) and append masked/compressed summaries for noisy `Bash` output via `PostToolUse` `additionalContext` *(note: Claude Code's `PostToolUse` does not mutate the raw `tool_response`)*:
 
 ```bash
-# Project-local .claude/settings.json (merges idempotently; add --global for ~/.claude/settings.json)
+# Claude Code (.claude/settings.json; add --global for ~/.claude/settings.json)
 s-len init claude --root /path/to/your-repo
-# Preview without writing:
+
+# Cursor (.cursor/mcp.json + .cursor/hooks.json with beforeShellExecution/beforeReadFile)
+s-len init cursor --root /path/to/your-repo
+
+# Antigravity (.antigravity/mcp.json; add --global for ~/.gemini/antigravity/mcp_config.json)
+s-len init antigravity --root /path/to/your-repo
+
+# Preview any target without writing:
 s-len init claude --root /path/to/your-repo --dry-run
 ```
+
+On Windows PowerShell:
+
+```powershell
+py -3.12 -m pip install -e .
+s-len --version
+s-len init claude --root C:\path\to\your-repo
+s-len ui
+```
+
+> **Windows security note:** POSIX `0600`/`0700` checks are skipped on Windows (`win32`). Protect `%USERPROFILE%\.config\tokdsl\master.key` and `%USERPROFILE%\.local\state\tokdsl\` with user-only NTFS ACLs (`icacls`), or keep the master key in Windows Credential Manager via `keyring`.
 
 ### Load `SKILL.md`
 

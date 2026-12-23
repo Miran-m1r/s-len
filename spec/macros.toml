@@ -353,14 +353,14 @@ args = [
 ]
 
 # ---------------------------------------------------------------------------
-# os domain (macOS adapter)
+# os domain (macOS / Linux / Windows adapters)
 # ---------------------------------------------------------------------------
 
 [[macro]]
 id = "os.app_open"
 op = "app"
 domain = "os"
-summary = "Open macOS application with open -a (enforces allowed_apps)"
+summary = "Open application (enforces allowed_apps)"
 handler = "os_app_open"
 os_adapter = "macos"
 risk_tier = "T1"
@@ -375,7 +375,7 @@ args = [
 id = "os.url_open"
 op = "url"
 domain = "os"
-summary = "Open http/https URL via macOS open (refuses secret unmasking)"
+summary = "Open http/https URL (refuses secret unmasking)"
 handler = "os_url_open"
 os_adapter = "macos"
 risk_tier = "T1"
@@ -390,7 +390,7 @@ args = [
 id = "os.reveal"
 op = "rv"
 domain = "os"
-summary = "Reveal trusted path in macOS Finder (open -R)"
+summary = "Reveal trusted path in file manager (Finder/xdg-open/Explorer)"
 handler = "os_reveal"
 os_adapter = "macos"
 risk_tier = "T1"
@@ -406,7 +406,7 @@ id = "os.ps"
 op = "ps"
 domain = "os"
 summary = "List running processes"
-argv = ["ps", "-eo", "pid,ppid,pcpu,pmem,comm"]
+handler = "os_ps"
 os_adapter = "macos"
 risk_tier = "T0"
 output_compressor = "log"
@@ -418,7 +418,7 @@ args = []
 id = "os.port"
 op = "port"
 domain = "os"
-summary = "Inspect listening process on TCP port via lsof"
+summary = "Inspect listening process on TCP port"
 handler = "os_port"
 os_adapter = "macos"
 risk_tier = "T0"
@@ -449,7 +449,7 @@ args = [
 id = "os.clip_get"
 op = "cb"
 domain = "os"
-summary = "Read macOS clipboard via pbpaste (T2; masked output)"
+summary = "Read clipboard (T2; masked output)"
 handler = "os_clip_get"
 os_adapter = "macos"
 risk_tier = "T2"
@@ -462,7 +462,7 @@ args = []
 id = "os.clip_set"
 op = "clips"
 domain = "os"
-summary = "Write text to macOS clipboard via pbcopy (refuses secret unmasking)"
+summary = "Write text to clipboard (refuses secret unmasking)"
 handler = "os_clip_set"
 os_adapter = "macos"
 risk_tier = "T1"

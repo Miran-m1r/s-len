@@ -1,4 +1,4 @@
-"""Declarative macro registry, macOS adapter, and T0/T1/T2 safety gate."""
+"""Declarative macro registry, macOS/Linux/Windows OS adapters, and T0/T1/T2 safety gate."""
 
 from __future__ import annotations
 
@@ -21,6 +21,12 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
+from tokdsl._compat import (
+    O_NOFOLLOW,
+    O_NONBLOCK,
+    fchmod_safe,
+    is_symlink_loop_error,
+)
 from tokdsl.config import Config
 from tokdsl.masker import Masker, is_env_file
 from tokdsl.vault import UnknownAliasError, UnmaskDeniedError, Vault
@@ -495,12 +501,17 @@ def _run_argv(
     resolved_pairs: list[tuple[str, str]] | None = None,
     redacted_override: tuple[str, ...] | None = None,
     masker: Masker | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> MacroResult:
     redacted = (
         redacted_override
         if redacted_override is not None
         else _redact_argv(tuple(argv), resolved_pairs or [])
     )
+    run_env = None
+    if extra_env:
+        run_env = os.environ.copy()
+        run_env.update(extra_env)
     try:
         proc = subprocess.run(
             argv,
@@ -512,6 +523,7 @@ def _run_argv(
             shell=False,
             timeout=timeout,
             cwd=str(cwd) if cwd is not None else None,
+            env=run_env,
         )
     except FileNotFoundError:
         return MacroResult(
@@ -554,7 +566,7 @@ def _run_argv(
 
 def _read_regular_file_bytes(resolved: Path) -> tuple[bytes | None, str | None]:
     """Read a regular file without following a leaf symlink; sniff null bytes in first 8192B."""
-    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK
     try:
         fd = os.open(resolved, flags)
     except FileNotFoundError:
@@ -562,7 +574,7 @@ def _read_regular_file_bytes(resolved: Path) -> tuple[bytes | None, str | None]:
     except IsADirectoryError:
         return None, "not a regular file"
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if is_symlink_loop_error(exc):
             return None, "refused symlink race"
         return None, str(exc.strerror or exc)
     try:
@@ -594,7 +606,7 @@ def _read_regular_file_bytes(resolved: Path) -> tuple[bytes | None, str | None]:
 def _write_no_symlink(resolved: Path, data: bytes, *, create: bool = True) -> None:
     if create:
         resolved.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_WRONLY | O_NOFOLLOW | O_NONBLOCK
     if create:
         flags |= os.O_CREAT
     fd = os.open(resolved, flags, 0o600)
@@ -647,15 +659,17 @@ def _reject_leading_dash(value: str, label: str) -> str:
 def _check_os_adapter(spec: MacroSpec) -> None:
     if spec.os_adapter is None:
         return
-    if spec.os_adapter == "macos":
-        if sys.platform == "darwin" or sys.platform.startswith("linux"):
+    if spec.os_adapter in ("macos", "host"):
+        if sys.platform == "darwin" or sys.platform.startswith("linux") or sys.platform == "win32":
             return
         raise PolicyDeniedError(
             RiskTier.T2,
             preview=spec.op,
-            reason=f"os adapter supports macOS and Linux (got {sys.platform!r})",
+            reason=f"os adapter supports macOS, Linux, and Windows (got {sys.platform!r})",
         )
     if spec.os_adapter == "linux" and sys.platform.startswith("linux"):
+        return
+    if spec.os_adapter == "windows" and sys.platform == "win32":
         return
     raise PolicyDeniedError(
         RiskTier.T2,
@@ -1214,13 +1228,13 @@ def _mkdir_no_symlink(path: Path, ctx: _ExecCtx, *, preview: str) -> None:
 
 
 def _copy_file_no_symlink(src: Path, dst: Path) -> None:
-    read_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    read_flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK
     src_fd = os.open(src, read_flags)
     try:
         src_st = os.fstat(src_fd)
         if not stat.S_ISREG(src_st.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", str(src))
-        write_flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        write_flags = os.O_WRONLY | os.O_CREAT | O_NOFOLLOW | O_NONBLOCK
         dst_fd = os.open(dst, write_flags, 0o600)
         try:
             dst_st = os.fstat(dst_fd)
@@ -1240,7 +1254,7 @@ def _copy_file_no_symlink(src: Path, dst: Path) -> None:
                     if n <= 0:
                         raise OSError(f"short write to {dst}")
                     written += n
-            os.fchmod(dst_fd, stat.S_IMODE(src_st.st_mode))
+            fchmod_safe(dst_fd, stat.S_IMODE(src_st.st_mode))
         finally:
             os.close(dst_fd)
     finally:
@@ -1722,8 +1736,122 @@ def _handle_dev_pkg_add(ctx: _ExecCtx) -> MacroResult:
 
 
 # ---------------------------------------------------------------------------
-# os handlers (macOS adapter)
+# os handlers (macOS / Linux / Windows adapters)
 # ---------------------------------------------------------------------------
+
+
+def _win32_powershell_exe() -> str:
+    return shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+
+
+def _build_os_app_open_argv(safe_name: str, *, platform: str = sys.platform) -> tuple[list[str], dict[str, str] | None]:
+    if platform == "darwin":
+        return ["open", "-a", safe_name], None
+    if platform == "win32":
+        return (
+            [
+                _win32_powershell_exe(),
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Process -FilePath $env:SLEN_TARGET",
+            ],
+            {"SLEN_TARGET": safe_name},
+        )
+    if "/" not in safe_name and ":" not in safe_name:
+        resolved_bin = shutil.which(safe_name)
+        if resolved_bin:
+            return [resolved_bin], None
+    return ["xdg-open", safe_name], None
+
+
+def _build_os_url_open_argv(target_url: str, *, platform: str = sys.platform) -> tuple[list[str], dict[str, str] | None]:
+    if platform == "darwin":
+        return ["open", "--", target_url], None
+    if platform == "win32":
+        return (
+            [
+                _win32_powershell_exe(),
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Process -FilePath $env:SLEN_TARGET",
+            ],
+            {"SLEN_TARGET": target_url},
+        )
+    return ["xdg-open", target_url], None
+
+
+def _build_os_reveal_argv(resolved: Path, *, platform: str = sys.platform) -> list[str]:
+    if platform == "darwin":
+        return ["open", "-R", "--", str(resolved)]
+    if platform == "win32":
+        return ["explorer.exe", f"/select,{resolved}"]
+    return ["xdg-open", str(resolved.parent)]
+
+
+def _build_os_ps_argv(*, platform: str = sys.platform) -> list[str]:
+    if platform == "win32":
+        return ["tasklist", "/FO", "TABLE", "/NH"]
+    return ["ps", "-eo", "pid,ppid,pcpu,pmem,comm"]
+
+
+def _build_os_port_argv(port_num: int, *, platform: str = sys.platform) -> list[str]:
+    if platform == "win32":
+        ps_bin = shutil.which("pwsh") or shutil.which("powershell")
+        if ps_bin or shutil.which("netstat") is None:
+            return [
+                ps_bin or "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                (
+                    f"Get-NetTCPConnection -LocalPort {port_num} -State Listen "
+                    "-ErrorAction SilentlyContinue | "
+                    "Select-Object LocalAddress,LocalPort,OwningProcess"
+                ),
+            ]
+        return ["netstat", "-ano", "-p", "TCP"]
+    if platform.startswith("linux") and not shutil.which("lsof") and shutil.which("ss"):
+        return ["ss", "-ltnp", f"sport = :{port_num}"]
+    return ["lsof", f"-iTCP:{port_num}", "-sTCP:LISTEN", "-n", "-P"]
+
+
+def _build_os_kill_argv(pid: int, signal_name: str, *, platform: str = sys.platform) -> list[str]:
+    if platform == "win32":
+        argv = ["taskkill", "/PID", str(pid)]
+        if signal_name == "KILL":
+            argv.insert(1, "/F")
+        return argv
+    return ["kill", f"-{signal_name}", str(pid)]
+
+
+def _build_os_clip_get_argv(*, platform: str = sys.platform) -> list[str]:
+    if platform == "darwin":
+        return ["pbpaste"]
+    if platform == "win32":
+        return [
+            _win32_powershell_exe(),
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw",
+        ]
+    return _linux_clip_get_argv()
+
+
+def _build_os_clip_set_argv(*, platform: str = sys.platform) -> list[str]:
+    if platform == "darwin":
+        return ["pbcopy"]
+    if platform == "win32":
+        return [
+            _win32_powershell_exe(),
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+        ]
+    return _linux_clip_set_argv()
 
 
 def _handle_os_app_open(ctx: _ExecCtx) -> MacroResult:
@@ -1740,8 +1868,36 @@ def _handle_os_app_open(ctx: _ExecCtx) -> MacroResult:
             preview=f"{ctx.spec.op} {safe_name}",
             reason=f"app {safe_name!r} not in allowed_apps",
         )
+    argv, extra_env = _build_os_app_open_argv(safe_name)
     return _run_argv(
-        ["open", "-a", safe_name] if sys.platform == "darwin" else ["xdg-open", safe_name],
+        argv,
+        cwd=None,
+        timeout=ctx.timeout,
+        tier=tier,
+        compressor=ctx.spec.output_compressor,
+        extra_env=extra_env,
+    )
+
+
+def _handle_os_url_open(ctx: _ExecCtx) -> MacroResult:
+    (target_url,) = ctx.parsed_args
+    _refuse_secret_aliases((target_url,), ctx.vault, sink="os:url_open", preview=f"{ctx.spec.op} <url>")
+    argv, extra_env = _build_os_url_open_argv(target_url)
+    return _run_argv(
+        argv,
+        cwd=None,
+        timeout=ctx.timeout,
+        tier=ctx.spec.risk_tier,
+        compressor=ctx.spec.output_compressor,
+        extra_env=extra_env,
+    )
+
+
+def _handle_os_reveal(ctx: _ExecCtx) -> MacroResult:
+    (raw_path,) = ctx.parsed_args
+    _, resolved, tier = _check_fs_path(ctx, raw_path)
+    return _run_argv(
+        _build_os_reveal_argv(resolved),
         cwd=None,
         timeout=ctx.timeout,
         tier=tier,
@@ -1749,11 +1905,9 @@ def _handle_os_app_open(ctx: _ExecCtx) -> MacroResult:
     )
 
 
-def _handle_os_url_open(ctx: _ExecCtx) -> MacroResult:
-    (target_url,) = ctx.parsed_args
-    _refuse_secret_aliases((target_url,), ctx.vault, sink="os:url_open", preview=f"{ctx.spec.op} <url>")
+def _handle_os_ps(ctx: _ExecCtx) -> MacroResult:
     return _run_argv(
-        ["open", "--", target_url] if sys.platform == "darwin" else ["xdg-open", target_url],
+        _build_os_ps_argv(),
         cwd=None,
         timeout=ctx.timeout,
         tier=ctx.spec.risk_tier,
@@ -1761,31 +1915,10 @@ def _handle_os_url_open(ctx: _ExecCtx) -> MacroResult:
     )
 
 
-def _handle_os_reveal(ctx: _ExecCtx) -> MacroResult:
-    (raw_path,) = ctx.parsed_args
-    _, resolved, tier = _check_fs_path(ctx, raw_path)
-    argv = (
-        ["open", "-R", "--", str(resolved)]
-        if sys.platform == "darwin"
-        else ["xdg-open", str(resolved.parent)]
-    )
-    return _run_argv(
-        argv,
-        cwd=None,
-        timeout=ctx.timeout,
-        tier=tier,
-        compressor=ctx.spec.output_compressor,
-    )
-
-
 def _handle_os_port(ctx: _ExecCtx) -> MacroResult:
     (port_num,) = ctx.parsed_args
-    if sys.platform.startswith("linux") and not shutil.which("lsof") and shutil.which("ss"):
-        argv = ["ss", "-ltnp", f"sport = :{port_num}"]
-    else:
-        argv = ["lsof", f"-iTCP:{port_num}", "-sTCP:LISTEN", "-n", "-P"]
     return _run_argv(
-        argv,
+        _build_os_port_argv(port_num),
         cwd=None,
         timeout=ctx.timeout,
         tier=ctx.spec.risk_tier,
@@ -1805,7 +1938,7 @@ def _handle_os_kill(ctx: _ExecCtx) -> MacroResult:
         reason="killing a process is T2",
     )
     return _run_argv(
-        ["kill", f"-{signal_name}", str(pid)],
+        _build_os_kill_argv(pid, signal_name),
         cwd=None,
         timeout=ctx.timeout,
         tier=tier,
@@ -1822,7 +1955,7 @@ def _handle_os_clip_get(ctx: _ExecCtx) -> MacroResult:
         reason="clipboard read is T2",
     )
     return _run_argv(
-        ["pbpaste"] if sys.platform == "darwin" else _linux_clip_get_argv(),
+        _build_os_clip_get_argv(),
         cwd=None,
         timeout=ctx.timeout,
         tier=tier,
@@ -1846,7 +1979,7 @@ def _handle_os_clip_set(ctx: _ExecCtx) -> MacroResult:
         )
     _refuse_secret_aliases((payload,), ctx.vault, sink="os:clip_set", preview=f"{ctx.spec.op} <text>")
     res = _run_argv(
-        ["pbcopy"] if sys.platform == "darwin" else _linux_clip_set_argv(),
+        _build_os_clip_set_argv(),
         cwd=None,
         timeout=ctx.timeout,
         tier=ctx.spec.risk_tier,
@@ -2236,6 +2369,7 @@ _HANDLERS: dict[str, Callable[[_ExecCtx], MacroResult]] = {
     "os_app_open": _handle_os_app_open,
     "os_url_open": _handle_os_url_open,
     "os_reveal": _handle_os_reveal,
+    "os_ps": _handle_os_ps,
     "os_port": _handle_os_port,
     "os_kill": _handle_os_kill,
     "os_clip_get": _handle_os_clip_get,
