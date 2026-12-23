@@ -17,6 +17,22 @@ This guide covers installing **S-len**, running it from the CLI, connecting it a
 
 ## 2. Installation
 
+### Fastest: One-Line Installer (auto-manages Python 3.12+ via `uv`)
+
+**macOS / Linux:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/Miran-m1r/s-len/main/scripts/install.sh | sh
+cd /path/to/your-repo && s-len setup && s-len doctor
+```
+
+**Windows PowerShell:**
+```powershell
+irm https://raw.githubusercontent.com/Miran-m1r/s-len/main/scripts/install.ps1 | iex
+cd C:\path\to\your-repo; s-len setup; s-len doctor
+```
+
+### From Source (for development)
+
 Clone the repository and install in editable mode:
 
 ```bash

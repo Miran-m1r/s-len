@@ -13,6 +13,8 @@ All notable changes to **S-len** (`s-len` / `tokdsl`) are documented here.
 - `s-len init antigravity --print-rule` snippet output (`SKILL.md` + `TERSE.md`).
 - Streaming `compute_stats_from_audit` in `stats.py` (bounded memory, keeps last 25 calls) and size-based log rotation in `AuditLogger` (`10 MB × 3` backups under `audit.jsonl.lock`).
 - Preferred `~/.config/s-len/config.toml` lookup with seamless fallback to `~/.config/tokdsl/config.toml`.
+- `s-len setup` (auto-detects Claude Code/Cursor/Antigravity, creates `~/.config/s-len/config.toml`, wires MCP + hooks idempotently) and `s-len doctor` (health checks + `--json`).
+- One-line installers `scripts/install.sh` (macOS/Linux) and `scripts/install.ps1` (Windows PowerShell) powered by `uv`, plus automatic GitHub Release creation in `.github/workflows/publish.yml`.
 - Updated `docs/ARCHITECTURE.md` to v0.6.0, updated `benchmark.py` banner to `S-len v0.6.0 Offline Benchmark`, and upgraded GitHub Actions to `checkout@v7`, `setup-python@v7`, `upload-artifact@v7`, and `download-artifact@v8`.
 
 ### Fixed

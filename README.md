@@ -13,6 +13,26 @@ It solves two problems at once:
 
 ---
 
+## Quick Install (30 Seconds)
+
+**macOS / Linux:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/Miran-m1r/s-len/main/scripts/install.sh | sh
+cd /path/to/your-project && s-len setup && s-len doctor
+```
+
+**Windows PowerShell:**
+```powershell
+irm https://raw.githubusercontent.com/Miran-m1r/s-len/main/scripts/install.ps1 | iex
+cd C:\path\to\your-project; s-len setup; s-len doctor
+```
+
+Both installers automatically install [`uv`](https://docs.astral.sh/uv/) if missing and fetch Python `3.12+` with no `sudo` needed. Once published on PyPI, pass `--pypi` (`-PyPI` on Windows) or run `uvx s-len mcp` directly.
+
+`s-len setup` detects **Claude Code, Cursor, and Antigravity**, creates `~/.config/s-len/config.toml` if missing, wires MCP + hooks idempotently, and `s-len doctor` verifies your entire setup.
+
+---
+
 ## Why S-len Doesn't Replace Normal English Words
 
 S-len intentionally targets **commands, structured outputs, repeated paths (`@a`), secrets (`$xx`), and noisy terminal logs** — not everyday prose:

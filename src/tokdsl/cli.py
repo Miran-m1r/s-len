@@ -349,6 +349,112 @@ def _cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_setup(args: argparse.Namespace) -> int:
+    import json
+
+    from tokdsl.hooks import (
+        build_antigravity_mcp_config,
+        build_claude_settings,
+        build_cursor_hooks_config,
+        build_cursor_mcp_config,
+    )
+    from tokdsl.onboarding import (
+        default_config_path,
+        detect_ides,
+        ensure_private_config_dir,
+        format_setup_summary,
+        ide_config_targets,
+        render_default_config,
+    )
+
+    root = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
+    if not args.dry_run and not root.is_dir():
+        raise FileNotFoundError(f"Root directory does not exist: {root}")
+
+    ides = list(dict.fromkeys(args.ides)) if args.ides else detect_ides(root)
+    cfg_file = default_config_path()
+    cfg_action = "skipped"
+    if not args.no_config:
+        if cfg_file.exists():
+            cfg_action = "exists"
+        elif args.dry_run:
+            cfg_action = "would-create"
+        else:
+            if cfg_file.parent.is_symlink() or cfg_file.is_symlink():
+                raise PermissionError(f"Config path must not be a symlink: {cfg_file}")
+            ensure_private_config_dir(cfg_file)
+            _write_text_atomic_private(cfg_file, render_default_config(root))
+            cfg_action = "created"
+
+    written: list[dict[str, str]] = []
+    for ide in ides:
+        paths = ide_config_targets(ide, root=root, global_scope=args.global_scope)
+        if ide == "claude":
+            merged = build_claude_settings(
+                _load_json_object_safe(paths[0], "Claude settings"),
+                root=root,
+                command=args.command,
+            )
+            pairs = [(paths[0], json.dumps(merged, indent=2) + "\n", "claude")]
+        elif ide == "cursor":
+            mcp_m = build_cursor_mcp_config(
+                _load_json_object_safe(paths[0], "Cursor MCP"),
+                root=root,
+                command=args.command,
+            )
+            hooks_m = build_cursor_hooks_config(
+                _load_json_object_safe(paths[1], "Cursor hooks"),
+                root=root,
+                command=args.command,
+            )
+            pairs = [
+                (paths[0], json.dumps(mcp_m, indent=2) + "\n", "cursor mcp"),
+                (paths[1], json.dumps(hooks_m, indent=2) + "\n", "cursor hooks"),
+            ]
+        else:
+            merged = build_antigravity_mcp_config(
+                _load_json_object_safe(paths[0], "Antigravity MCP"),
+                root=root,
+                command=args.command,
+            )
+            pairs = [(paths[0], json.dumps(merged, indent=2) + "\n", "antigravity")]
+        for path, content, label in pairs:
+            if not args.dry_run:
+                _write_text_atomic_private(path, content)
+            written.append({"label": label, "path": str(path)})
+
+    result = {
+        "root": str(root),
+        "dry_run": bool(args.dry_run),
+        "config_path": str(cfg_file),
+        "config_action": cfg_action,
+        "ides": ides,
+        "written": written,
+    }
+    if args.json:
+        sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    else:
+        sys.stdout.write(format_setup_summary(result) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    import json
+
+    from tokdsl.onboarding import format_doctor_text, run_doctor
+
+    root = Path(args.root).expanduser().resolve() if args.root else Path.cwd().resolve()
+    cfg_path = Path(args.config).expanduser() if args.config else None
+    report = run_doctor(root=root, config_path=cfg_path)
+    if args.json:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    else:
+        sys.stdout.write(format_doctor_text(report) + "\n")
+    sys.stdout.flush()
+    return 0 if report["healthy"] else 1
+
+
 def _cmd_stats(args: argparse.Namespace) -> int:
     import json
 
@@ -516,6 +622,35 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print ready-to-paste Antigravity agent rule snippet (SKILL.md + TERSE.md)",
     )
     p_init.set_defaults(func=_cmd_init)
+
+    p_setup = sub.add_parser(
+        "setup",
+        help="One-command setup: create config.toml and wire detected IDEs",
+    )
+    p_setup.add_argument("--root", default=None, metavar="PATH")
+    p_setup.add_argument(
+        "--ide",
+        action="append",
+        choices=("claude", "cursor", "antigravity"),
+        default=None,
+        dest="ides",
+        help="Explicit IDE target (repeat to configure multiple; auto-detects if omitted)",
+    )
+    p_setup.add_argument("--global", dest="global_scope", action="store_true")
+    p_setup.add_argument("--command", default="s-len", metavar="CMD")
+    p_setup.add_argument("--no-config", action="store_true", help="Skip creating config.toml")
+    p_setup.add_argument("--dry-run", action="store_true")
+    p_setup.add_argument("--json", action="store_true")
+    p_setup.set_defaults(func=_cmd_setup)
+
+    p_doctor = sub.add_parser(
+        "doctor",
+        help="Verify Python, CLI, bundled resources, config, key permissions, and IDE wiring",
+    )
+    p_doctor.add_argument("--root", default=None, metavar="PATH")
+    p_doctor.add_argument("--config", default=None, metavar="PATH")
+    p_doctor.add_argument("--json", action="store_true")
+    p_doctor.set_defaults(func=_cmd_doctor)
 
     p_stats = sub.add_parser("stats", help="Summarize token savings from audit.jsonl")
     p_stats.add_argument("--since", type=int, default=None, metavar="DAYS")
