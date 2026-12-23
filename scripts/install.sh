@@ -8,7 +8,7 @@ set -eu
 SOURCE="git+https://github.com/Miran-m1r/s-len.git"
 for arg in "$@"; do
   case "$arg" in
-    --pypi) SOURCE="s-len" ;;
+    --pypi) SOURCE="slen-mcp" ;;
     --help|-h)
       echo "Usage: install.sh [--pypi]"
       exit 0

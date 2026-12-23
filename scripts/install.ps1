@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$Source = if ($PyPI) { "s-len" } else { "git+https://github.com/Miran-m1r/s-len.git" }
+$Source = if ($PyPI) { "slen-mcp" } else { "git+https://github.com/Miran-m1r/s-len.git" }
 
 Write-Host "==> Installing S-len (source: $Source)" -ForegroundColor Cyan
 

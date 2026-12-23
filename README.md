@@ -27,7 +27,7 @@ irm https://raw.githubusercontent.com/Miran-m1r/s-len/main/scripts/install.ps1 |
 cd C:\path\to\your-project; s-len setup; s-len doctor
 ```
 
-Both installers automatically install [`uv`](https://docs.astral.sh/uv/) if missing and fetch Python `3.12+` with no `sudo` needed. Once published on PyPI, pass `--pypi` (`-PyPI` on Windows) or run `uvx s-len mcp` directly.
+Both installers automatically install [`uv`](https://docs.astral.sh/uv/) if missing and fetch Python `3.12+` with no `sudo` needed. Once published on PyPI, pass `--pypi` (`-PyPI` on Windows), run `pip install slen-mcp`, or run `uvx --from slen-mcp s-len mcp` directly (the CLI command remains `s-len`).
 
 `s-len setup` detects **Claude Code, Cursor, and Antigravity**, creates `~/.config/s-len/config.toml` if missing, wires MCP + hooks idempotently, and `s-len doctor` verifies your entire setup.
 

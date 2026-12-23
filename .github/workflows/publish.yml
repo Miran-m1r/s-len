@@ -46,7 +46,7 @@ jobs:
       - name: Smoke-test non-editable wheel outside repo root
         run: |
           python -m venv /tmp/slen-smoke
-          /tmp/slen-smoke/bin/pip install --no-cache-dir dist/s_len-*.whl
+          /tmp/slen-smoke/bin/pip install --no-cache-dir dist/slen_mcp-*.whl
           (cd /tmp && /tmp/slen-smoke/bin/s-len --version && /tmp/slen-smoke/bin/python -c "from tokdsl.resources import read_resource_text; assert 'S-len' in read_resource_text('SKILL.md'); print('WHEEL_SMOKE_OK=1')")
       - name: Upload dist artifacts
         uses: actions/upload-artifact@v7
@@ -61,7 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: testpypi
-      url: https://test.pypi.org/p/s-len
+      url: https://test.pypi.org/p/slen-mcp
     permissions:
       id-token: write
     steps:
@@ -80,7 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/s-len/
+      url: https://pypi.org/project/slen-mcp/
     permissions:
       id-token: write
     steps:

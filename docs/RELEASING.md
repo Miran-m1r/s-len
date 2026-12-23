@@ -4,7 +4,7 @@ S-len publishes via **PyPI Trusted Publishing** (`.github/workflows/publish.yml`
 
 ## One-Time Setup
 
-1. Create a PyPI project (and optionally a TestPyPI project) for `s-len`.
+1. Create a PyPI project (and optionally a TestPyPI project) for `slen-mcp` (CLI command stays `s-len`).
 2. In **PyPI → Publishing → Add a new pending publisher**:
    - **Owner:** `Miran-m1r`
    - **Repository:** `s-len`
@@ -32,7 +32,7 @@ S-len publishes via **PyPI Trusted Publishing** (`.github/workflows/publish.yml`
 After publication, users can run:
 
 ```bash
-pip install s-len
+pip install slen-mcp
 # or zero-install MCP:
-uvx s-len mcp --root /path/to/repo
+uvx --from slen-mcp s-len mcp --root /path/to/repo
 ```
